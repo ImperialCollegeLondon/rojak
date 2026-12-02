@@ -10,6 +10,9 @@ import numpy as np
 import pyproj
 import scipy.interpolate as si
 
+# Defined in core, which atmosphere may import but not the reverse, and re-exported here for existing callers
+from rojak.core.indexing import is_periodic_longitude  # noqa: F401
+
 
 def wrap_longitude_offset(lons: np.ndarray, relative_to: float) -> np.ndarray:
     """Longitude offsets relative to a reference longitude, wrapped to the range ``[-180, 180)``
@@ -132,51 +135,6 @@ def project_about_centre(
         xi=(x_km_mesh.ravel(), y_km_mesh.ravel()),
         method="linear",
     ).reshape(n_km, n_km, *trailing_shape)
-
-
-def is_periodic_longitude(lons: np.ndarray) -> bool:
-    """Whether the longitudes cover the whole globe, such that interpolation should wrap across the seam.
-
-    The meridian gap is the gap from the largest longitude, round the globe, to the smallest longitude, i.e.
-    ``360 - (max - min)``. The longitudes are periodic if the seam gap is no larger than the largest spacing between
-    adjacent longitudes, i.e. crossing the seam is no different to crossing any other grid cell. This does not
-    require the longitudes to be regularly spaced.
-
-    If the seam gap is zero (e.g. ``[0, 360]`` inclusive), the longitudes already cover the seam so they are not
-    treated as periodic.
-
-    Args:
-        lons (numpy.ndarray): 1D array of longitudes in degrees, in either ``[-180, 180)`` or ``[0, 360)``.
-
-    Returns:
-        bool: ``True`` if interpolation should wrap across the seam.
-
-    Examples
-    --------
-
-    >>> is_periodic_longitude(np.arange(0, 360, 0.25))
-    True
-    >>> is_periodic_longitude(np.arange(-80, 20.1, 0.25))
-    False
-
-    The longitudes do not need to be regularly spaced
-
-    >>> is_periodic_longitude(np.array([0.0, 0.5, *np.arange(1.0, 360.0, 1.0)]))
-    True
-
-    Including both 0 and 360 degrees means the seam is already covered
-
-    >>> is_periodic_longitude(np.arange(0, 360.1, 0.25))
-    False
-    """
-    if lons.size < 2:  # noqa: PLR2004
-        return False
-    sorted_lons = np.sort(lons)
-    meridian_gap: float = 360.0 - (sorted_lons[-1] - sorted_lons[0])
-    if meridian_gap <= 0 or np.isclose(meridian_gap, 0.0):
-        return False
-    largest_spacing: float = np.diff(sorted_lons).max()
-    return bool(meridian_gap < largest_spacing or np.isclose(meridian_gap, largest_spacing))
 
 
 def bilinear_about_point(

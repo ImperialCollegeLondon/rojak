@@ -164,33 +164,6 @@ class TestProjectAboutCentre:
         assert np.isnan(result).all()
 
 
-class TestIsPeriodicLongitude:
-    @pytest.mark.parametrize(
-        ("lons", "expected"),
-        [
-            pytest.param(np.arange(0, 360, 0.25), True, id="global_0_to_360"),
-            pytest.param(np.arange(-180, 180, 0.25), True, id="global_-180_to_180"),
-            pytest.param(np.arange(359.75, -0.1, -0.25), True, id="global_descending"),
-            pytest.param(np.arange(-80, 20.1, 0.25), False, id="regional"),
-            pytest.param(np.arange(0, 360.1, 0.25), False, id="global_with_duplicated_seam"),
-            pytest.param(np.array([10.0]), False, id="single_point"),
-            pytest.param(
-                np.array([0.0, 0.5, *np.arange(1.0, 360.0, 1.0)]), True, id="global_irregular_spacing_at_start"
-            ),
-            pytest.param(
-                np.setdiff1d(np.arange(0.0, 360.0, 1.0), np.arange(100.0, 150.0, 1.0)),
-                True,
-                id="global_with_hole_away_from_seam",
-            ),
-            pytest.param(np.arange(0.0, 350.0, 1.0), False, id="nearly_global"),
-            pytest.param(np.linspace(0, 360, 1441)[:-1], True, id="global_linspace"),
-            pytest.param(np.linspace(0, 360, 1441), False, id="global_linspace_with_duplicated_seam"),
-        ],
-    )
-    def test_is_periodic_longitude(self, lons: np.ndarray, expected: bool) -> None:
-        assert is_periodic_longitude(lons) is expected
-
-
 class TestBilinearAboutPoint:
     # Descending latitudes, as used by ERA5
     lats: np.ndarray = np.arange(70, 29.9, -0.5)
