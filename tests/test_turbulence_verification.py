@@ -175,6 +175,34 @@ def test_observation_coordinates_as_arrays(grid_setup: GridSetup, case_size: Thi
         )
 
 
+def obs_with_coord_values(case: ThisTestCaseValues, prototype: xr.DataArray) -> dd.DataFrame:
+    """Build observational data with coordinate-value columns.
+
+    ``grid_observations`` locates each observation by its coordinate values (``datetime``, ``latitude``,
+    ``longitude``, ``level``), not by integer indices. This helper converts the index-based test fixture data into
+    coordinate-value data so that the two tests that exercise ``has_observation`` and
+    ``grid_has_positive_turbulence_observation`` can pass observations that ``grid_observations`` can locate.
+
+    ``coordinates_of_observations`` is no longer called by those methods — the locating happens inside
+    ``grid_observations`` using the coordinate columns built here.
+    """
+    indices = case.indices
+    lat_vals = prototype["latitude"].to_numpy()[indices["lat_index"]]
+    lon_vals = prototype["longitude"].to_numpy()[indices["lon_index"]]
+    time_vals = prototype["time"].to_numpy()[indices["time_index"]]
+    level_vals = prototype["pressure_level"].to_numpy()[indices["level_index"]]
+    df = pd.DataFrame(
+        {
+            AmdarDataHarmoniser.latitude_column: lat_vals,
+            AmdarDataHarmoniser.longitude_column: lon_vals,
+            AmdarDataHarmoniser.time_column: time_vals,
+            AmdarDataHarmoniser.level_column: level_vals,
+            **{col: indices[col] for col in ("maxEDR", "medEDR")},
+        }
+    )
+    return dd.from_pandas(df, npartitions=case.observational_data.npartitions)
+
+
 def coords_of_obs_return_value(obs_data: dd.DataFrame) -> ObservationCoordinates:
     return ObservationCoordinates(
         obs_data["level_index"].to_dask_array(lengths=True),
@@ -312,16 +340,13 @@ class TestAmdarDataHarmoniser:
     @pytest.mark.parametrize("case_size", possible_test_case_sizes)
     def test_has_observation(self, mocker: "MockerFixture", case_size: ThisTestCaseSize, grid_setup: GridSetup) -> None:
         case: ThisTestCaseValues = get_test_case(case_size, grid_setup.grid_prototype)
-        amdar_turb_data_mock, _ = amdar_data_mock(mocker, case.observational_data)
+        # has_observation now delegates to grid_observations, which locates each observation directly by its coordinate
+        # values (datetime, latitude, longitude, level), not by calling coordinates_of_observations.
+        obs = obs_with_coord_values(case, grid_setup.grid_prototype)
+        amdar_turb_data_mock, _ = amdar_data_mock(mocker, obs)
 
         data_harmoniser: AmdarDataHarmoniser = AmdarDataHarmoniser(
             amdar_turb_data_mock, grid_setup.grid_prototype, grid_setup.time_window
-        )
-
-        get_coords_mock = mocker.patch.object(
-            data_harmoniser,
-            "coordinates_of_observations",
-            return_value=coords_of_obs_return_value(case.observational_data),
         )
 
         desired: xr.DataArray = xr.zeros_like(grid_setup.grid_prototype, dtype=int)
@@ -330,7 +355,6 @@ class TestAmdarDataHarmoniser:
             desired[index] = 1
 
         was_observed: xr.DataArray = data_harmoniser.has_observation()
-        get_coords_mock.assert_called_once()
         np.testing.assert_array_equal(was_observed, desired)
 
         assert was_observed.sum().compute() == num_points
@@ -341,7 +365,10 @@ class TestAmdarDataHarmoniser:
         self, mocker: "MockerFixture", case_size: ThisTestCaseSize, min_edr: float, grid_setup: GridSetup
     ) -> None:
         case: ThisTestCaseValues = get_test_case(case_size, grid_setup.grid_prototype)
-        amdar_turb_data_mock, _ = amdar_data_mock(mocker, case.observational_data)
+        # grid_has_positive_turbulence_observation now delegates to grid_observations, which locates observations by
+        # coordinate values (datetime, latitude, longitude, level) — coordinates_of_observations is no longer called.
+        obs = obs_with_coord_values(case, grid_setup.grid_prototype)
+        amdar_turb_data_mock, _ = amdar_data_mock(mocker, obs)
 
         data_harmoniser: AmdarDataHarmoniser = AmdarDataHarmoniser(
             amdar_turb_data_mock, grid_setup.grid_prototype, grid_setup.time_window
@@ -361,13 +388,7 @@ class TestAmdarDataHarmoniser:
                     case.indices[cond.observed_turbulence_column_name][i] > min_edr
                 )
 
-        get_coords_mock = mocker.patch.object(
-            data_harmoniser,
-            "coordinates_of_observations",
-            return_value=coords_of_obs_return_value(case.observational_data),
-        )
         computed: xr.Dataset = data_harmoniser.grid_has_positive_turbulence_observation(conditions)
-        get_coords_mock.assert_called_once()
 
         for condition in conditions:
             col_name: str = condition.observed_turbulence_column_name
