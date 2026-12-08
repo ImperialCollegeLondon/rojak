@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 class CompositeInterpolation(StrEnum):
     """Interpolation used to map data onto the km grid when compositing.
 
-    Used by :func:`composite_about_points` and :class:`CompositeAboutPoints`.
+    Used by :func:`composite_about_extrema`, :func:`composite_about_points` and :class:`CompositeAboutPoints`.
 
     Attributes:
         GRIDDATA: Linear interpolation in projected (km) space with :func:`scipy.interpolate.griddata`. Requires a
@@ -141,10 +141,12 @@ def _project_data_about_extrema(
     lons: np.ndarray,
     max_km_extent: float,
     grid_km_spacing: float,
+    interpolation: CompositeInterpolation,
+    is_lon_periodic: bool,
     int_for_center: int = 2,
     lat_lon_buffer: float = 0.5,
 ) -> np.ndarray:
-    """Re-project a ``(lat, lon)`` field about the centre of an extremum mask with :func:`scipy.interpolate.griddata`.
+    """Re-project a ``(lat, lon)`` field about the centre of an extremum mask with ``interpolation``.
 
     Called via :func:`xarray.apply_ufunc` with ``vectorize=True``, so it gets one ``(lat, lon)`` slice at a time.
 
@@ -165,8 +167,8 @@ def _project_data_about_extrema(
         centre_lon,
         lats,
         lons,
-        interpolation=CompositeInterpolation.GRIDDATA,
-        is_lon_periodic=False,
+        interpolation=interpolation,
+        is_lon_periodic=is_lon_periodic,
         lat_lon_buffer=lat_lon_buffer,
     )
 
@@ -184,6 +186,7 @@ def composite_about_extrema(
     grid_km_spacing: float = 25,
     int_for_center: int = 2,
     is_only_extrema_region: bool = False,
+    interpolation: CompositeInterpolation = CompositeInterpolation.GRIDDATA,
 ) -> xr.DataArray:
     """Composite a geophysical field onto a common km-scale grid centred on each extremum.
 
@@ -222,10 +225,12 @@ def composite_about_extrema(
         is_only_extrema_region (bool): If ``True``, pixels in ``target_data`` that fall outside the labelled
             extremum region (i.e. where ``extrema_data == 0``) are masked to ``NaN`` before compositing.
             Defaults to ``False``.
+        interpolation (CompositeInterpolation): Interpolation used to map the data onto the km grid. See
+            :class:`CompositeInterpolation`. Defaults to :attr:`CompositeInterpolation.GRIDDATA`.
 
     Returns:
-        xr.DataArray: Composited field with dimensions
-        ``(n_extrema, [vert_dim_name,] y_km, x_km)`` and coordinates:
+        xr.DataArray: Composited field with dimensions ``(n_extrema, [vert_dim_name,] y_km, x_km)``. Its dtype is that
+        of ``target_data`` if it is a floating point type, otherwise ``float64``. It has the coordinates:
 
         - ``n_extrema`` - integer index for each extremum.
         - ``time`` - source timestamp of each extremum, attached to
@@ -301,6 +306,8 @@ def composite_about_extrema(
             "max_km_extent": max_km_extent,
             "grid_km_spacing": grid_km_spacing,
             "int_for_center": int_for_center,
+            "interpolation": CompositeInterpolation(interpolation),
+            "is_lon_periodic": is_periodic_longitude(target_data[lon_dim_name].to_numpy()),
         },
         input_core_dims=[
             [lat_dim_name, lon_dim_name],  # mask
@@ -311,7 +318,7 @@ def composite_about_extrema(
         ],
         dask="parallelized",
         vectorize=True,
-        output_dtypes=[target_data.dtype],
+        output_dtypes=[_composite_output_dtype(target_data.dtype)],
         dask_gufunc_kwargs={
             "output_sizes": {
                 "y_km": n_km,

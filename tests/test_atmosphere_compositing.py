@@ -8,7 +8,11 @@ import pyproj
 import pytest
 import xarray as xr
 
-from rojak.atmosphere._compositing_kernels import is_periodic_longitude
+from rojak.atmosphere._compositing_kernels import (
+    bilinear_project_about_centre,
+    is_periodic_longitude,
+    project_about_centre,
+)
 from rojak.atmosphere.compositing import (
     CompositeAboutPoints,
     CompositeInterpolation,
@@ -266,6 +270,240 @@ class TestCompositeAboutExtrema:
         )
         assert "pressure_level" in result.coords
         np.testing.assert_array_equal(result["pressure_level"], pressure)
+
+
+CENTRE_VALUE = 2  # Pixel value that marks an extremum centre in the extrema mask, as int_for_center's default
+
+
+def _extrema_mask(
+    lats: np.ndarray, lons: np.ndarray, times: np.ndarray, centres: tuple[tuple[int, int], ...]
+) -> xr.DataArray:
+    """Extrema mask with one 3x3 region and centre per extremum, at the ``(latitude, longitude)`` index of each centre.
+
+    ``times[i]`` is the time step that extremum ``i`` selects from the target.
+    """
+    data = np.zeros((len(centres), lats.size, lons.size), dtype=np.int8)
+    for i, (lat_idx, lon_idx) in enumerate(centres):
+        data[i, lat_idx - 1 : lat_idx + 2, lon_idx - 1 : lon_idx + 2] = 1  # region
+        data[i, lat_idx, lon_idx] = CENTRE_VALUE
+    return xr.DataArray(
+        data,
+        dims=("n_extrema", "latitude", "longitude"),
+        coords={
+            "n_extrema": np.arange(len(centres)),
+            "time": ("n_extrema", times),
+            "latitude": lats,
+            "longitude": lons,
+        },
+    )
+
+
+def _brute_force_composites(
+    target: xr.DataArray,
+    extrema: xr.DataArray,
+    interpolation: CompositeInterpolation,
+    max_km_extent: float,
+    grid_km_spacing: float,
+    *,
+    is_only_extrema_region: bool = False,
+) -> np.ndarray:
+    """Reference that loops over the extrema in plain Python, selecting each extremum's own time step.
+
+    The GRIDDATA reference uses the default ``lat_lon_buffer`` of 0.5 degrees, as the default call does. With
+    ``is_only_extrema_region``, the field is masked to the extremum's region before it is projected.
+    """
+    lats = target["latitude"].to_numpy()
+    lons = target["longitude"].to_numpy()
+    km_coords = np.arange(-max_km_extent, max_km_extent + 1, grid_km_spacing)
+    is_lon_periodic = is_periodic_longitude(lons)
+    composites = np.full((extrema.sizes["n_extrema"], km_coords.size, km_coords.size), np.nan)
+    for i in range(extrema.sizes["n_extrema"]):
+        mask = extrema.isel(n_extrema=i).to_numpy()
+        lat_indices, lon_indices = np.nonzero(mask == CENTRE_VALUE)
+        assert len(lat_indices) == 1
+        centre_lat = float(lats[lat_indices[0]])
+        centre_lon = float(lons[lon_indices[0]])
+        field = target.sel(time=extrema["time"].to_numpy()[i]).to_numpy()
+        if is_only_extrema_region:
+            field = np.where(mask > 0, field, np.nan)
+        if interpolation is CompositeInterpolation.GRIDDATA:
+            composites[i] = project_about_centre(
+                field, km_coords, centre_lat, centre_lon, lats, lons, 0.5, km_coords.size
+            )
+        else:
+            composites[i] = bilinear_project_about_centre(
+                field, km_coords, centre_lat, centre_lon, lats, lons, is_lon_periodic=is_lon_periodic
+            )
+    return composites
+
+
+class TestCompositeAboutExtremaInterpolation:
+    """Interpolation choice, float64 output for integer input and float32 output for float32 input."""
+
+    max_km_extent: float = 1000.0
+    grid_km_spacing: float = 50.0
+    lats: np.ndarray = np.arange(30.0, 70.01, 0.5)
+    lons: np.ndarray = np.arange(-40.0, 20.01, 0.5)
+    times: np.ndarray = np.array(["2025-12-29T00", "2025-12-29T06", "2025-12-29T12"], dtype="datetime64[h]")
+    # (latitude index, longitude index) of the centre of each extremum on the lats/lons grid above
+    centre_indices: tuple[tuple[int, int], ...] = ((40, 60), (25, 30), (60, 90))
+
+    def _scenario(self, values: np.ndarray) -> tuple[xr.DataArray, xr.DataArray]:
+        """Target with the given values on the class grid, and extrema at different times and places."""
+        target = xr.DataArray(
+            values,
+            dims=("time", "latitude", "longitude"),
+            coords={"time": self.times, "latitude": self.lats, "longitude": self.lons},
+        )
+        extrema = _extrema_mask(self.lats, self.lons, self.times[[2, 0, 1]], self.centre_indices)
+        return target, extrema
+
+    @staticmethod
+    def _gaussian_low(lats: np.ndarray, lons: np.ndarray, lat0: float, lon0: float, sigma: float = 5.0) -> np.ndarray:
+        lat_grid, lon_grid = np.meshgrid(lats, lons, indexing="ij")
+        return np.exp(-((lat_grid - lat0) ** 2 + (lon_grid - lon0) ** 2) / (2 * sigma**2))
+
+    def test_default_call_matches_brute_force_griddata(self) -> None:
+        rng = np.random.default_rng(42)
+        target, extrema = self._scenario(rng.normal(size=(self.times.size, self.lats.size, self.lons.size)))
+
+        result = composite_about_extrema(
+            target, extrema, max_km_extent=self.max_km_extent, grid_km_spacing=self.grid_km_spacing
+        )
+        expected = _brute_force_composites(
+            target, extrema, CompositeInterpolation.GRIDDATA, self.max_km_extent, self.grid_km_spacing
+        )
+
+        km_coords = np.arange(-self.max_km_extent, self.max_km_extent + 1, self.grid_km_spacing)
+        assert result.dims == ("n_extrema", "y_km", "x_km")
+        np.testing.assert_array_equal(result["y_km"].to_numpy(), km_coords)
+        np.testing.assert_array_equal(result["x_km"].to_numpy(), km_coords)
+        np.testing.assert_array_equal(result["time"].to_numpy(), extrema["time"].to_numpy())
+        np.testing.assert_allclose(result.to_numpy(), expected, equal_nan=True)
+
+    @pytest.mark.parametrize("interpolation", list(CompositeInterpolation))
+    def test_centre_value_equals_field_at_centre(self, interpolation: CompositeInterpolation) -> None:
+        lats = np.arange(30.0, 70.01, 0.25)
+        lons = np.arange(-40.0, 20.01, 0.25)
+        # The centre is a native grid point, so both schemes must return the field value there exactly
+        field = self._gaussian_low(lats, lons, lat0=50.0, lon0=-10.0)
+        target = xr.DataArray(
+            field[None],
+            dims=("time", "latitude", "longitude"),
+            coords={"time": self.times[:1], "latitude": lats, "longitude": lons},
+        )
+        extrema = _extrema_mask(lats, lons, self.times[:1], ((80, 120),))
+
+        result = composite_about_extrema(
+            target,
+            extrema,
+            interpolation=interpolation,
+            max_km_extent=self.max_km_extent,
+            grid_km_spacing=self.grid_km_spacing,
+        )
+        centre_index = round(self.max_km_extent / self.grid_km_spacing)
+        centre_value = result.isel(n_extrema=0, y_km=centre_index, x_km=centre_index).item()
+        np.testing.assert_allclose(centre_value, field[80, 120], atol=1e-6)
+
+    def test_griddata_and_bilinear_agree_on_smooth_gaussian(self) -> None:
+        lats = np.arange(30.0, 70.01, 0.25)
+        lons = np.arange(-40.0, 20.01, 0.25)
+        field = self._gaussian_low(lats, lons, lat0=50.0, lon0=-10.0)
+        target = xr.DataArray(
+            field[None],
+            dims=("time", "latitude", "longitude"),
+            coords={"time": self.times[:1], "latitude": lats, "longitude": lons},
+        )
+        extrema = _extrema_mask(lats, lons, self.times[:1], ((80, 120),))
+
+        composites = {
+            interpolation: composite_about_extrema(
+                target,
+                extrema,
+                interpolation=interpolation,
+                max_km_extent=self.max_km_extent,
+                grid_km_spacing=self.grid_km_spacing,
+            ).to_numpy()
+            for interpolation in CompositeInterpolation
+        }
+        griddata = composites[CompositeInterpolation.GRIDDATA]
+        bilinear = composites[CompositeInterpolation.BILINEAR]
+        assert np.isfinite(griddata).all()
+        assert np.isfinite(bilinear).all()
+        np.testing.assert_allclose(bilinear, griddata, atol=5e-3)
+
+    def test_bilinear_is_nan_outside_native_grid(self) -> None:
+        lats = np.arange(40.0, 60.01, 0.25)
+        lons = np.arange(-20.0, 0.01, 0.25)
+        target = xr.DataArray(
+            np.ones((1, lats.size, lons.size)),
+            dims=("time", "latitude", "longitude"),
+            coords={"time": self.times[:1], "latitude": lats, "longitude": lons},
+        )
+        extrema = _extrema_mask(lats, lons, self.times[:1], ((40, 40),))
+        max_km_extent, grid_km_spacing = 2000.0, 50.0
+
+        result = composite_about_extrema(
+            target,
+            extrema,
+            interpolation=CompositeInterpolation.BILINEAR,
+            max_km_extent=max_km_extent,
+            grid_km_spacing=grid_km_spacing,
+        ).to_numpy()[0]
+
+        # Independent check: inverse-project every km point and see whether it lies inside the native domain
+        km_coords = np.arange(-max_km_extent, max_km_extent + 1, grid_km_spacing)
+        x_km, y_km = np.meshgrid(km_coords, km_coords)
+        ortho = pyproj.Proj(proj="ortho", lat_0=50.0, lon_0=-10.0, units="km", ellps="WGS84")
+        new_lons, new_lats = ortho(x_km, y_km, inverse=True)
+        lon_offsets = (new_lons + 10.0 + 180.0) % 360.0 - 180.0  # relative to the centre longitude
+        margin = 0.05
+        is_clearly_inside = (
+            (new_lats > lats[0] + margin)
+            & (new_lats < lats[-1] - margin)
+            & (lon_offsets > lons[0] + 10.0 + margin)
+            & (lon_offsets < lons[-1] + 10.0 - margin)
+        )
+        is_clearly_outside = (
+            (new_lats < lats[0] - margin)
+            | (new_lats > lats[-1] + margin)
+            | (lon_offsets < lons[0] + 10.0 - margin)
+            | (lon_offsets > lons[-1] + 10.0 + margin)
+        )
+        assert is_clearly_inside.any()
+        assert is_clearly_outside.any()
+        assert np.isnan(result[is_clearly_outside]).all()
+        assert np.isfinite(result[is_clearly_inside]).all()
+
+    @pytest.mark.parametrize(
+        ("input_dtype", "output_dtype", "tolerance"),
+        [
+            pytest.param(np.int64, np.float64, 1e-7, id="integer_gives_float64"),
+            # Same values as the float64 computation, up to float32 precision
+            pytest.param(np.float32, np.float32, 1e-5, id="float32_gives_float32"),
+        ],
+    )
+    @pytest.mark.parametrize("interpolation", list(CompositeInterpolation))
+    def test_output_dtype_and_values(
+        self, interpolation: CompositeInterpolation, input_dtype: type, output_dtype: type, tolerance: float
+    ) -> None:
+        values = np.random.default_rng(42).normal(scale=50.0, size=(self.times.size, self.lats.size, self.lons.size))
+        target, extrema = self._scenario(values.astype(input_dtype))
+        assert target.dtype == input_dtype
+
+        result = composite_about_extrema(
+            target,
+            extrema,
+            interpolation=interpolation,
+            max_km_extent=self.max_km_extent,
+            grid_km_spacing=self.grid_km_spacing,
+        )
+        expected = _brute_force_composites(
+            target.astype(np.float64), extrema, interpolation, self.max_km_extent, self.grid_km_spacing
+        )
+
+        assert result.dtype == output_dtype
+        np.testing.assert_allclose(result.to_numpy(), expected, rtol=tolerance, atol=tolerance, equal_nan=True)
 
 
 class TestCompositeAboutPoints:
