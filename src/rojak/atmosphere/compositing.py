@@ -133,44 +133,58 @@ def _project_about_centre(
             assert_never(unreachable)
 
 
-def _project_data_about_extrema(
-    extrema_mask: np.ndarray,
-    data_values: np.ndarray,
-    *,
+def _composite_time_steps(
+    field: np.ndarray,
+    centre_lats: np.ndarray,
+    centre_lons: np.ndarray,
     lats: np.ndarray,
     lons: np.ndarray,
+    region: np.ndarray | None = None,
+    *,
     max_km_extent: float,
     grid_km_spacing: float,
     interpolation: CompositeInterpolation,
     is_lon_periodic: bool,
-    int_for_center: int = 2,
+    out_dtype: np.dtype,
     lat_lon_buffer: float = 0.5,
 ) -> np.ndarray:
-    """Re-project a ``(lat, lon, *trailing)`` field about the centre of a ``(lat, lon)`` extremum mask.
+    """Re-project the field of each time step about every extremum in that time step.
 
-    Called via :func:`xarray.apply_ufunc` with ``vectorize=True``, so it gets one extremum at a time.
+    Called via :func:`xarray.apply_ufunc` by :func:`composite_about_extrema`, so each time step is read by one task.
+
+    Args:
+        field: Shape ``(*loop, lat, lon, *trailing)``. The loop dimensions are time and, if each level has its own
+            centre, the vertical levels.
+        centre_lats: Shape ``(*loop, nth_at_step)``. ``NaN`` where there is no extremum.
+        centre_lons: Shape ``(*loop, nth_at_step)``.
+        region: Optional, shape ``(*loop, nth_at_step, lat, lon)``. The field is ``NaN`` where it is ``0``.
 
     Returns:
-        numpy.ndarray: Shape ``(n_km, n_km, *trailing)``, see :func:`_km_grid`. All ``NaN`` if the mask has no centre.
-
-    Raises:
-        ValueError: If the mask has more than one centre.
+        numpy.ndarray: Shape ``(*loop, nth_at_step, n_km, n_km, *trailing)``, ``NaN`` where there is no extremum.
     """
     km_coords = _km_grid(max_km_extent, grid_km_spacing)
-    centre_lat, centre_lon = _locate_centre(extrema_mask, lats, lons, int_for_center=int_for_center)
-    if np.isnan(centre_lat):
-        return np.full((km_coords.size, km_coords.size, *data_values.shape[2:]), np.nan)
-    return _project_about_centre(
-        data_values,
-        km_coords,
-        centre_lat,
-        centre_lon,
-        lats,
-        lons,
-        interpolation=interpolation,
-        is_lon_periodic=is_lon_periodic,
-        lat_lon_buffer=lat_lon_buffer,
-    )
+    trailing_shape: tuple[int, ...] = field.shape[centre_lats.ndim + 1 :]
+
+    composited = np.full((*centre_lats.shape, km_coords.size, km_coords.size, *trailing_shape), np.nan, dtype=out_dtype)
+    for centre in np.ndindex(*centre_lats.shape):
+        if np.isnan(centre_lats[centre]):
+            continue
+        values: np.ndarray = field[centre[:-1]]
+        if region is not None:
+            in_region = region[centre].reshape(*region.shape[-2:], *(1,) * len(trailing_shape)) > 0
+            values = np.where(in_region, values, np.nan)
+        composited[centre] = _project_about_centre(
+            values,
+            km_coords,
+            float(centre_lats[centre]),
+            float(centre_lons[centre]),
+            lats,
+            lons,
+            interpolation=interpolation,
+            is_lon_periodic=is_lon_periodic,
+            lat_lon_buffer=lat_lon_buffer,
+        )
+    return composited
 
 
 class _ScratchDims(StrEnum):
@@ -178,9 +192,16 @@ class _ScratchDims(StrEnum):
 
     Attributes:
         VARIABLE: Holds the data variables of an :class:`xarray.Dataset` stacked into one array.
+        NTH_AT_STEP: Which extremum of its time step, see :class:`_ExtremaPerTimeStep`.
+        LAT_COORD: Latitude passed to :func:`xarray.apply_ufunc` as an input. Coords get their own dims, so they are
+            not aligned or broadcast against the field.
+        LON_COORD: Longitude, as ``LAT_COORD``.
     """
 
     VARIABLE = "variable"
+    NTH_AT_STEP = "_nth_at_step"
+    LAT_COORD = "lat_c"
+    LON_COORD = "lon_c"
 
 
 @overload
@@ -246,7 +267,7 @@ def composite_about_extrema(
     :class:`xarray.Dataset` also share one projection.
 
     If ``target_data`` is a dask array, the latitude, longitude, shared vertical and variable dimensions are rechunked
-    to a single chunk each.
+    to a single chunk each. Each time step with extrema is read by one task; time steps without extrema are not read.
 
     Args:
         target_data (xr.DataArray | xr.Dataset): Geophysical field to composite. Must contain at minimum the
@@ -313,6 +334,11 @@ def composite_about_extrema(
         vert_dim_name=vert_dim_name,
     )
 
+    # Only the time steps with extrema are read
+    extrema_times: np.ndarray = extrema_data[time_dim_name].to_numpy()
+    layout = _ExtremaPerTimeStep.from_times(extrema_times, step_dim=time_dim_name, extrema_dim=num_extrema_dim)
+    target_data = target_data.sel({time_dim_name: layout.unique_times})
+
     is_dataset: bool = isinstance(target_data, xr.Dataset)
     target_array: xr.DataArray = _stack_data_variables(target_data) if is_dataset else target_data
 
@@ -325,38 +351,57 @@ def composite_about_extrema(
         shared_dims.append(_ScratchDims.VARIABLE)
     field_core_dims: list[str] = [lat_dim_name, lon_dim_name, *shared_dims]
 
-    extrema_times: np.ndarray = extrema_data[time_dim_name].to_numpy()
-    target_with_extrema_dim: xr.DataArray = (
-        target_array.sel({time_dim_name: extrema_times})
-        .assign_coords({time_dim_name: extrema_data[num_extrema_dim].to_numpy()})
-        .rename({time_dim_name: num_extrema_dim})
+    field = _as_single_chunk(target_array, field_core_dims)
+
+    # Coords are inputs, not kwargs, so a lazy graph stores them once
+    is_lazy = target_array.chunks is not None or extrema_data.chunks is not None
+    lon_values: np.ndarray = target_array[lon_dim_name].to_numpy()
+    lats = _coordinate_as_input(target_array[lat_dim_name].to_numpy(), _ScratchDims.LAT_COORD, is_lazy=is_lazy)
+    lons = _coordinate_as_input(lon_values, _ScratchDims.LON_COORD, is_lazy=is_lazy)
+
+    # Per-extremum coords do not apply once grouped by time step
+    extrema_masks = _as_single_chunk(extrema_data.drop_vars(list(extrema_data.coords)), [lat_dim_name, lon_dim_name])
+    centre_lats, centre_lons = _centres_per_time_step(
+        extrema_masks, lats, lons, layout, spatial_dims=[lat_dim_name, lon_dim_name], int_for_center=int_for_center
     )
+    inputs: list[xr.DataArray] = [field, centre_lats, centre_lons, lats, lons]
+    input_core_dims: list[list[str]] = [
+        field_core_dims,
+        [_ScratchDims.NTH_AT_STEP],
+        [_ScratchDims.NTH_AT_STEP],
+        [_ScratchDims.LAT_COORD],
+        [_ScratchDims.LON_COORD],
+    ]
     if is_only_extrema_region:
-        target_with_extrema_dim = target_with_extrema_dim.where(extrema_data > 0)
+        region = layout.group((extrema_masks > 0).astype(np.int8)).where(layout.is_extremum, 0)
+        inputs.append(_as_single_chunk(region, [_ScratchDims.NTH_AT_STEP, lat_dim_name, lon_dim_name]))
+        input_core_dims.append([_ScratchDims.NTH_AT_STEP, lat_dim_name, lon_dim_name])
 
     km_coords = _km_grid(max_km_extent, grid_km_spacing)
     output_dtype: np.dtype = _composite_output_dtype(target_array.dtype)
 
-    composited_data: xr.DataArray = xr.apply_ufunc(
-        _project_data_about_extrema,
-        _as_single_chunk(extrema_data, [lat_dim_name, lon_dim_name]),
-        _as_single_chunk(target_with_extrema_dim, field_core_dims),
+    composited_per_step: xr.DataArray = xr.apply_ufunc(
+        _composite_time_steps,
+        *inputs,
         kwargs={
-            "lats": target_array[lat_dim_name].to_numpy(),
-            "lons": target_array[lon_dim_name].to_numpy(),
             "max_km_extent": max_km_extent,
             "grid_km_spacing": grid_km_spacing,
-            "int_for_center": int_for_center,
             "interpolation": CompositeInterpolation(interpolation),
-            "is_lon_periodic": is_periodic_longitude(target_array[lon_dim_name].to_numpy()),
+            "is_lon_periodic": is_periodic_longitude(lon_values),
+            "out_dtype": output_dtype,
         },
-        input_core_dims=[[lat_dim_name, lon_dim_name], field_core_dims],
-        output_core_dims=[["y_km", "x_km", *shared_dims]],
+        input_core_dims=input_core_dims,
+        output_core_dims=[[_ScratchDims.NTH_AT_STEP, "y_km", "x_km", *shared_dims]],
         dask="parallelized",
-        vectorize=True,
         output_dtypes=[output_dtype],
-        dask_gufunc_kwargs={"output_sizes": {"y_km": km_coords.size, "x_km": km_coords.size}},
-    ).transpose(*loop_dims, *shared_dims, "y_km", "x_km")
+        dask_gufunc_kwargs={
+            "output_sizes": {
+                "y_km": km_coords.size,
+                "x_km": km_coords.size,
+            }
+        },
+    )
+    composited_data = layout.ungroup(composited_per_step).transpose(*loop_dims, *shared_dims, "y_km", "x_km")
 
     coords = {
         num_extrema_dim: extrema_data[num_extrema_dim],
@@ -437,6 +482,121 @@ def _as_single_chunk(array: xr.DataArray, dims: Sequence[str]) -> xr.DataArray:
 def _coordinate_as_dask(values: np.ndarray) -> da.Array:
     """Wrap a 1D coordinate as a single chunk dask array, so the graph stores it once instead of once per task."""
     return da.from_array(values, chunks=-1)  # pyright: ignore[reportArgumentType]  # signature mismatch in the dask stubs
+
+
+def _coordinate_as_input(values: np.ndarray, dim: str, *, is_lazy: bool) -> xr.DataArray:
+    """Wrap a 1D coordinate as an :func:`xarray.apply_ufunc` input along its own dimension ``dim``."""
+    return xr.DataArray(_coordinate_as_dask(values) if is_lazy else values, dims=(dim,))
+
+
+@dataclass(frozen=True, eq=False)
+class _ExtremaPerTimeStep:
+    """Index maps between the extrema and a padded ``(step_dim, nth_at_step)`` grouping of them by time step.
+
+    Holds no data, only the indices to :meth:`group` an array along ``extrema_dim`` and :meth:`ungroup` it back.
+    Every time step is padded to as many extrema as the busiest one. Padding is ``-1`` in ``extremum_at``.
+    """
+
+    step_dim: str
+    extrema_dim: str
+    unique_times: np.ndarray
+    step_of_extremum: np.ndarray
+    nth_at_step: np.ndarray
+    extremum_at: np.ndarray
+
+    @classmethod
+    def from_times(cls, extrema_times: np.ndarray, *, step_dim: str, extrema_dim: str) -> "_ExtremaPerTimeStep":
+        """Lay out the extrema by their time. Extrema of the same time step keep their order.
+
+        >>> layout = _ExtremaPerTimeStep.from_times(np.array([2, 0, 2, 2]), step_dim="time", extrema_dim="n_extrema")
+        >>> layout.unique_times
+        array([0, 2])
+        >>> layout.extremum_at
+        array([[ 1, -1, -1],
+               [ 0,  2,  3]])
+        """
+        unique_times, step_of_extremum = np.unique(extrema_times, return_inverse=True)
+        step_of_extremum = step_of_extremum.reshape(-1)
+        num_per_step = np.bincount(step_of_extremum)
+        # Position of each extremum among the extrema sorted by time step, less the position of its time step's first
+        by_step = np.argsort(step_of_extremum, kind="stable")
+        nth_at_step = np.empty_like(step_of_extremum)
+        nth_at_step[by_step] = np.arange(by_step.size) - np.repeat(np.cumsum(num_per_step) - num_per_step, num_per_step)
+        extremum_at = np.full((unique_times.size, num_per_step.max()), -1, dtype=np.intp)
+        extremum_at[step_of_extremum, nth_at_step] = np.arange(step_of_extremum.size)
+        return cls(
+            step_dim=step_dim,
+            extrema_dim=extrema_dim,
+            unique_times=unique_times,
+            step_of_extremum=step_of_extremum,
+            nth_at_step=nth_at_step,
+            extremum_at=extremum_at,
+        )
+
+    @property
+    def is_extremum(self) -> xr.DataArray:
+        """Whether each ``(step_dim, nth_at_step)`` holds an extremum, i.e. is not padding."""
+        return self._per_step(self.extremum_at >= 0)
+
+    def group(self, per_extremum: xr.DataArray) -> xr.DataArray:
+        """Gather an array along ``extrema_dim`` into ``(step_dim, nth_at_step)``.
+
+        Padding holds the first extremum, so it must be masked with :attr:`is_extremum`.
+        """
+        return per_extremum.isel({self.extrema_dim: self._per_step(np.maximum(self.extremum_at, 0))})
+
+    def ungroup(self, grouped: xr.DataArray) -> xr.DataArray:
+        """Select each extremum from ``(step_dim, nth_at_step)``, back along ``extrema_dim`` in the original order."""
+        return grouped.isel(
+            {
+                self.step_dim: xr.DataArray(self.step_of_extremum, dims=self.extrema_dim),
+                _ScratchDims.NTH_AT_STEP: xr.DataArray(self.nth_at_step, dims=self.extrema_dim),
+            }
+        ).drop_vars([self.step_dim, _ScratchDims.NTH_AT_STEP])
+
+    def _per_step(self, values: np.ndarray) -> xr.DataArray:
+        return xr.DataArray(
+            values,
+            dims=(self.step_dim, _ScratchDims.NTH_AT_STEP),
+            coords={_ScratchDims.NTH_AT_STEP: np.arange(self.extremum_at.shape[1])},
+        )
+
+
+def _centres_per_time_step(
+    extrema_masks: xr.DataArray,
+    lats: xr.DataArray,
+    lons: xr.DataArray,
+    layout: _ExtremaPerTimeStep,
+    *,
+    spatial_dims: list[str],
+    int_for_center: int,
+) -> tuple[xr.DataArray, xr.DataArray]:
+    """Latitude and longitude of the centre of each extremum, grouped by time step with ``layout``.
+
+    Returns:
+        Centres with dims ``(step_dim, nth_at_step)``, plus vertical if the masks have it. ``NaN`` where there is no
+        centre.
+
+    Raises:
+        ValueError: When computed, if a mask has more than one centre.
+    """
+    centres: tuple[xr.DataArray, xr.DataArray] = xr.apply_ufunc(
+        _locate_centre,
+        extrema_masks,
+        lats,
+        lons,
+        kwargs={"int_for_center": int_for_center},
+        input_core_dims=[spatial_dims, [_ScratchDims.LAT_COORD], [_ScratchDims.LON_COORD]],
+        output_core_dims=[[], []],
+        dask="parallelized",
+        vectorize=True,
+        output_dtypes=[np.float64, np.float64],
+    )
+    centre_lats, centre_lons = (
+        _as_single_chunk(xr.where(layout.is_extremum, layout.group(centre), np.nan), [_ScratchDims.NTH_AT_STEP])
+        for centre in centres
+    )
+    return centre_lats, centre_lons
 
 
 class _LayoutColumn(StrEnum):
