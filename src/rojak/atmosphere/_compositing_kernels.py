@@ -192,26 +192,94 @@ def bilinear_about_point(
 
     Uses :class:`scipy.interpolate.RegularGridInterpolator`. Points outside the domain are ``NaN``. The output has the
     shape of the target points followed by any trailing dimensions of ``data_values``.
+
+    The interpolator is only built on the window covering the targets plus one point either side, so the result matches
+    the whole field but the cost does not grow with it.
     """
+    trailing_shape: tuple[int, ...] = data_values.shape[2:]
     # Normalise longitudes into the same convention as the data, e.g. [-180, 180) vs [0, 360), i.e. into the 360
     # degrees centred on the middle of the range of the data
     middle_of_lons: float = lons.min() + 180.0
     target_lons = middle_of_lons + wrap_longitude_offset(target_lons, middle_of_lons)
 
+    # Targets not visible in the projection are not finite
+    is_finite = np.isfinite(target_lats) & np.isfinite(target_lons)
+    if not is_finite.any():
+        return np.full((*np.shape(target_lats), *trailing_shape), np.nan)
+    finite_lats = target_lats[is_finite]
+    finite_lons = target_lons[is_finite]
+    lat_window = _window_about(lats, float(finite_lats.min()), float(finite_lats.max()))
+
     if is_lon_periodic:
         if lons[0] > lons[-1]:
-            # Make ascending so that the wrapped column is appended after the largest longitude
+            # Make ascending so that the longitudes can be continued past the seam
             lons = lons[::-1]
             data_values = data_values[:, ::-1]
-        # RegularGridInterpolator does not wrap, so append the first column at +360 degrees so that targets between
-        # the last and first longitude are bracketed
-        lons = np.append(lons, lons[0] + 360.0)
-        data_values = np.concatenate([data_values, data_values[:, :1]], axis=1)
+        # Targets either side of the seam sit at opposite ends of the range. Shift those after it by 360 degrees
+        # if that makes the targets one contiguous range
+        across_seam = np.where(target_lons < lons[0] + 180.0, target_lons + 360.0, target_lons)
+        if np.ptp(across_seam[is_finite]) < np.ptp(finite_lons):
+            target_lons = across_seam
+            finite_lons = across_seam[is_finite]
+        # RegularGridInterpolator does not wrap, so continue the window past the seam
+        lon_indices = _periodic_window_about(lons, float(finite_lons.min()), float(finite_lons.max()))
+        window_lons = lons[lon_indices % lons.size] + 360.0 * (lon_indices // lons.size)
+        window_values = data_values[lat_window][:, lon_indices % lons.size]
+    else:
+        lon_window = _window_about(lons, float(finite_lons.min()), float(finite_lons.max()))
+        window_lons = lons[lon_window]
+        window_values = data_values[lat_window, lon_window]
 
-    interpolator = si.RegularGridInterpolator(
-        (lats, lons), data_values, method="linear", bounds_error=False, fill_value=np.nan
-    )
-    return interpolator((target_lats, target_lons))
+    # One call for all trailing slices. It matches separate 2D calls only to rounding, as 2D input takes a faster path
+    return si.RegularGridInterpolator(
+        (lats[lat_window], window_lons), window_values, method="linear", bounds_error=False, fill_value=np.nan
+    )((target_lats, target_lons))
+
+
+def _ascending_window_about(ascending: np.ndarray, low: float, high: float) -> tuple[int, int]:
+    """Start and (exclusive) stop of the points of ``ascending`` that bracket ``[low, high]``, plus one either side.
+
+    The window is clipped to ``ascending``, and has at least two points if ``ascending`` does.
+
+    >>> _ascending_window_about(np.arange(10.0), 3.5, 5.0)
+    (2, 7)
+    >>> _ascending_window_about(np.arange(10.0), -4.0, -2.0)
+    (0, 2)
+    """
+    start = int(np.searchsorted(ascending, low, side="right")) - 2
+    stop = int(np.searchsorted(ascending, high, side="left")) + 2
+    return max(start, 0), min(stop, ascending.size)
+
+
+def _window_about(coord: np.ndarray, low: float, high: float) -> slice:
+    """Slice of a monotonic (ascending or descending) ``coord`` that brackets ``[low, high]``, plus one point either
+    side.
+
+    >>> _window_about(np.arange(9.0, -0.1, -1.0), 3.5, 5.0)
+    slice(3, 8, None)
+    """
+    if coord[0] <= coord[-1]:
+        return slice(*_ascending_window_about(coord, low, high))
+    start, stop = _ascending_window_about(coord[::-1], low, high)
+    return slice(coord.size - stop, coord.size - start)
+
+
+def _periodic_window_about(ascending_lons: np.ndarray, low: float, high: float) -> np.ndarray:
+    """Indices of the longitudes that bracket ``[low, high]``, plus one either side, continued periodically.
+
+    Index ``k`` is the longitude ``ascending_lons[k % n] + 360 * (k // n)``, where ``n = ascending_lons.size``, so an
+    index is negative or at least ``n`` where the window crosses the seam.
+
+    >>> _periodic_window_about(np.arange(0.0, 360.0, 90.0), 300.0, 370.0)
+    array([2, 3, 4, 5, 6])
+    """
+    n = ascending_lons.size
+    first_lon = float(ascending_lons[0])
+    turns_low = int(np.floor((low - first_lon) / 360.0))
+    below_low = int(np.searchsorted(ascending_lons, low - 360.0 * turns_low, side="right")) - 1
+    turns_high = int(np.floor((high - first_lon) / 360.0))
+    above_high = int(np.searchsorted(ascending_lons, high - 360.0 * turns_high, side="left"))
+    return np.arange(turns_low * n + below_low - 1, turns_high * n + above_high + 2)
 
 
 def bilinear_project_about_centre(

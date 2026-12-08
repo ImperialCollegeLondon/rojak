@@ -507,3 +507,87 @@ class TestKernelModuleDependencies:
                 imported.add(node.module)
         top_level_packages = {name.split(".")[0] for name in imported}
         assert not top_level_packages & {"xarray", "dask"}
+
+
+class TestBilinearAboutPointWindow:
+    """The interpolator is built on a window around the targets, not on the whole periodic field.
+
+    The interpolator is recorded by patching the class where :mod:`scipy.interpolate` exposes it, so each call shows the
+    grid it was given.
+    """
+
+    lats: np.ndarray = np.arange(-89.5, 90.0, 1.0)
+    lons: np.ndarray = np.arange(0.0, 360.0, 1.0)
+
+    @pytest.mark.parametrize("centre_lon", [100.0, 0.0, 359.5, 180.0])
+    def test_interpolator_grid_is_smaller_than_field(self, mocker: "MockerFixture", centre_lon: float) -> None:
+        real_interpolator = si.RegularGridInterpolator
+        spy = mocker.patch("scipy.interpolate.RegularGridInterpolator", side_effect=real_interpolator)
+        data = np.random.default_rng(42).normal(size=(self.lats.size, self.lons.size))
+        target_lons = np.mod(centre_lon + np.array([-0.5, 0.0, 0.5]), 360.0)
+
+        bilinear_about_point(
+            data,
+            target_lats=np.array([44.5, 45.0, 45.5]),
+            target_lons=target_lons,
+            lats=self.lats,
+            lons=self.lons,
+            is_lon_periodic=True,
+        )
+
+        assert len(spy.call_args_list) > 0
+        for call in spy.call_args_list:
+            grid_lats, grid_lons = call.args[0]
+            assert len(grid_lats) < self.lats.size
+            assert len(grid_lons) < self.lons.size
+
+
+class TestBilinearAboutPointPeriodicReference:
+    """The reference interpolates the whole field with its first longitude column appended at +360 degrees, using
+    :class:`scipy.interpolate.RegularGridInterpolator` directly. It does not depend on how :func:`bilinear_about_point`
+    windows the field, so it pins the values at the periodic seam and near the poles.
+    """
+
+    lats: np.ndarray = np.arange(-89.5, 90.0, 1.0)
+    lons: np.ndarray = np.arange(0.0, 360.0, 1.0)
+
+    @staticmethod
+    def _full_field_reference(
+        data: np.ndarray, target_lats: np.ndarray, target_lons: np.ndarray, lats: np.ndarray, lons: np.ndarray
+    ) -> np.ndarray:
+        wrapped_lons = np.append(lons, lons[0] + 360.0)
+        wrapped_data = np.concatenate([data, data[:, :1]], axis=1)
+        interpolator = si.RegularGridInterpolator(
+            (lats, wrapped_lons), wrapped_data, method="linear", bounds_error=False, fill_value=np.nan
+        )
+        return interpolator(np.column_stack([target_lats, target_lons]))
+
+    @pytest.mark.parametrize(
+        ("centre_lat", "centre_lon"),
+        [
+            pytest.param(0.0, 0.0, id="equator_at_0"),
+            pytest.param(0.0, 180.0, id="equator_at_180"),
+            pytest.param(0.0, 359.75, id="equator_just_below_360"),
+            pytest.param(85.0, 0.0, id="north_pole_side_at_0"),
+            pytest.param(85.0, 180.0, id="north_pole_side_at_180"),
+            pytest.param(85.0, 359.75, id="north_pole_side_just_below_360"),
+        ],
+    )
+    def test_matches_full_field_with_wrap_column(self, centre_lat: float, centre_lon: float) -> None:
+        data = np.random.default_rng(42).normal(size=(self.lats.size, self.lons.size))
+        offset_lats, offset_lons = np.meshgrid(np.linspace(-3.0, 3.0, 7), np.linspace(-3.0, 3.0, 7), indexing="ij")
+        target_lats = centre_lat + offset_lats.ravel()
+        target_lons = np.mod(centre_lon + offset_lons.ravel(), 360.0)
+
+        actual = bilinear_about_point(
+            data,
+            target_lats=target_lats,
+            target_lons=target_lons,
+            lats=self.lats,
+            lons=self.lons,
+            is_lon_periodic=True,
+        )
+        expected = self._full_field_reference(data, target_lats, target_lons, self.lats, self.lons)
+
+        assert np.isfinite(expected).all()
+        np.testing.assert_allclose(actual, expected, rtol=1e-12)
