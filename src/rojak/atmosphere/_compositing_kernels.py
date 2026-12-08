@@ -52,12 +52,14 @@ def project_about_centre(
     lat_lon_buffer: float,
     n_km: int,
 ) -> np.ndarray:
-    """Re-project a 2D data field onto a km-scale Cartesian grid centred on a given latitude and longitude.
+    """Re-project a data field onto a km-scale Cartesian grid centred on a given latitude and longitude.
 
     Constructs a WGS-84 orthographic projection (:class:`pyproj.Proj`) anchored at the centre and interpolates
     ``data_values`` from its native lat/lon grid onto a regular ``(y_km, x_km)`` Cartesian grid using linear
     interpolation via :func:`scipy.interpolate.griddata`. This is the shared implementation used by
     :func:`~rojak.atmosphere.compositing._project_about_centre`.
+
+    Trailing dimensions after ``(lat, lon)`` (e.g. vertical levels) share one triangulation.
 
     The re-projection pipeline is:
 
@@ -71,7 +73,7 @@ def project_about_centre(
     4. Interpolate the remaining native data onto the regular km grid.
 
     Args:
-        data_values (numpy.ndarray): Geophysical field to re-project, of shape ``(lat, lon)``.
+        data_values (numpy.ndarray): Geophysical field to re-project, of shape ``(lat, lon, *trailing)``.
         km_coords (numpy.ndarray): 1D array of the km coordinates of the output grid, used for both x and y.
         centre_lat (float): Latitude of the centre in degrees.
         centre_lon (float): Longitude of the centre in degrees. Can be in either ``[-180, 180)`` or ``[0, 360)``,
@@ -84,11 +86,12 @@ def project_about_centre(
         n_km (int): Number of points in ``km_coords``.
 
     Returns:
-        numpy.ndarray: Data field interpolated onto the km grid, of shape ``(n_km, n_km)`` with the axes ordered
-        ``(y_km, x_km)``. Points of the km grid that lie outside of the input data (e.g. beyond the edge of a regional
-        domain) are ``NaN``. If fewer than 3 visible input points fall within the extent of the km grid (e.g. the
-        centre is outside of the domain of the input data), an array filled with ``NaN`` is returned.
+        numpy.ndarray: Data field interpolated onto the km grid, of shape ``(n_km, n_km, *trailing)`` with the axes
+        ordered ``(y_km, x_km, *trailing)``. Points of the km grid that lie outside of the input data (e.g. beyond the
+        edge of a regional domain) are ``NaN``. If fewer than 3 visible input points fall within the extent of the km
+        grid (e.g. the centre is outside of the domain of the input data), an array filled with ``NaN`` is returned.
     """
+    trailing_shape: tuple[int, ...] = data_values.shape[2:]
     # km grid that we want to map the data onto
     x_km_mesh, y_km_mesh = np.meshgrid(km_coords, km_coords)
 
@@ -120,14 +123,15 @@ def project_about_centre(
     is_finite = np.isfinite(x_km_within) & np.isfinite(y_km_within)
     min_points_for_triangulation: int = 3
     if np.count_nonzero(is_finite) < min_points_for_triangulation:
-        return np.full((n_km, n_km), np.nan)
+        return np.full((n_km, n_km, *trailing_shape), np.nan)
 
+    # Values are (n_points, *trailing), so griddata triangulates once for every trailing slice
     return si.griddata(
         points=(x_km_within[is_finite], y_km_within[is_finite]),
         values=data_within[is_finite],
         xi=(x_km_mesh.ravel(), y_km_mesh.ravel()),
         method="linear",
-    ).reshape(n_km, n_km)
+    ).reshape(n_km, n_km, *trailing_shape)
 
 
 def is_periodic_longitude(lons: np.ndarray) -> bool:
@@ -184,9 +188,10 @@ def bilinear_about_point(
     lons: np.ndarray,
     is_lon_periodic: bool,
 ) -> np.ndarray:
-    """Bilinearly interpolate a 2D ``(lat, lon)`` field at the given target lat/lon points.
+    """Bilinearly interpolate a ``(lat, lon, *trailing)`` field at the given target lat/lon points.
 
-    Uses :class:`scipy.interpolate.RegularGridInterpolator`. Points outside the domain are ``NaN``.
+    Uses :class:`scipy.interpolate.RegularGridInterpolator`. Points outside the domain are ``NaN``. The output has the
+    shape of the target points followed by any trailing dimensions of ``data_values``.
     """
     # Normalise longitudes into the same convention as the data, e.g. [-180, 180) vs [0, 360), i.e. into the 360
     # degrees centred on the middle of the range of the data
@@ -219,14 +224,14 @@ def bilinear_project_about_centre(
     *,
     is_lon_periodic: bool,
 ) -> np.ndarray:
-    """Re-project a 2D data field onto a km-scale Cartesian grid centred on a given latitude and longitude.
+    """Re-project a data field onto a km-scale Cartesian grid centred on a given latitude and longitude.
 
     Uses the same WGS-84 orthographic projection and km grid as :func:`project_about_centre`, but interpolates
     bilinearly on the native lat/lon grid (see :func:`bilinear_about_point`) instead of triangulating in projected
     space. This is significantly faster as no triangulation is required.
 
     Args:
-        data_values (numpy.ndarray): Geophysical field to re-project, of shape ``(lat, lon)``.
+        data_values (numpy.ndarray): Geophysical field to re-project, of shape ``(lat, lon, *trailing)``.
         km_coords (numpy.ndarray): 1D array of the km coordinates of the output grid, used for both x and y.
         centre_lat (float): Latitude of the centre in degrees.
         centre_lon (float): Longitude of the centre in degrees.
@@ -235,8 +240,8 @@ def bilinear_project_about_centre(
         is_lon_periodic (bool): Whether ``lons`` covers the whole globe, see :func:`is_periodic_longitude`.
 
     Returns:
-        numpy.ndarray: Data field interpolated onto the km grid, of shape ``(n_km, n_km)`` with the axes ordered
-        ``(y_km, x_km)``. Points of the km grid that lie outside of the input data are ``NaN``.
+        numpy.ndarray: Data field interpolated onto the km grid, of shape ``(n_km, n_km, *trailing)`` with the axes
+        ordered ``(y_km, x_km, *trailing)``. Points of the km grid that lie outside of the input data are ``NaN``.
     """
     x_km_mesh, y_km_mesh = np.meshgrid(km_coords, km_coords)
     ortho: pyproj.Proj = pyproj.Proj(proj="ortho", lat_0=centre_lat, lon_0=centre_lon, units="km", ellps="WGS84")
