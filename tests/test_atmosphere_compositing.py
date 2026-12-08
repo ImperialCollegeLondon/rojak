@@ -8,10 +8,12 @@ import pyproj
 import pytest
 import xarray as xr
 
+from rojak.atmosphere._compositing_kernels import is_periodic_longitude
 from rojak.atmosphere.compositing import (
     CompositeAboutPoints,
     CompositeInterpolation,
-    _project_data_about_extrema,
+    _locate_centre,
+    _project_about_centre,
     composite_about_extrema,
     composite_about_points,
 )
@@ -21,54 +23,82 @@ if TYPE_CHECKING:
     from pytest_mock import MockerFixture
 
 
-class TestProjectDataAboutExtrema:
+def _project_about_extremum(
+    extrema_mask: np.ndarray,
+    data_values: np.ndarray,
+    lats: np.ndarray,
+    lons: np.ndarray,
+    max_km_extent: float,
+    grid_km_spacing: float,
+    int_for_center: int = 2,
+) -> np.ndarray:
+    """Locate the centre of a single mask and re-project the field about it, as composite_about_extrema does."""
+    km_coords = np.arange(-max_km_extent, max_km_extent + 1, grid_km_spacing)
+    centre_lat, centre_lon = _locate_centre(extrema_mask, lats, lons, int_for_center=int_for_center)
+    return _project_about_centre(
+        data_values,
+        km_coords,
+        centre_lat,
+        centre_lon,
+        lats,
+        lons,
+        interpolation=CompositeInterpolation.GRIDDATA,
+        is_lon_periodic=is_periodic_longitude(lons),
+        lat_lon_buffer=0.5,
+    )
+
+
+class TestLocateCentre:
+    target_shape: tuple[int, int] = (161, 441)
+    lats: np.ndarray = np.linspace(65.0, 25.0, 161)
+    lons: np.ndarray = np.linspace(-100.0, 10.0, 441)
+
+    def test_returns_centre_of_the_marked_pixel(self) -> None:
+        mask = np.zeros(self.target_shape, dtype=np.int8)
+        mask[8:13, 18:23] = 1
+        mask[10, 20] = 2
+
+        assert _locate_centre(mask, self.lats, self.lons, int_for_center=2) == (self.lats[10], self.lons[20])
+
+    def test_returns_nan_when_no_centre(self) -> None:
+        centre_lat, centre_lon = _locate_centre(
+            np.zeros(self.target_shape, dtype=np.int8), self.lats, self.lons, int_for_center=2
+        )
+
+        assert np.isnan(centre_lat)
+        assert np.isnan(centre_lon)
+
+    def test_raises_if_multiple_centres(self) -> None:
+        mask = np.zeros(self.target_shape, dtype=np.int8)
+        mask[10, 20] = 2
+        mask[50, 100] = 2  # second centre — invalid
+
+        with pytest.raises(ValueError, match="There should only be one extrema"):
+            _locate_centre(mask, self.lats, self.lons, int_for_center=2)
+
+    def test_custom_int_for_center(self) -> None:
+        mask = np.zeros(self.target_shape, dtype=np.int8)
+        mask[8:13, 18:23] = 1
+        mask[10, 20] = 9
+
+        assert _locate_centre(mask, self.lats, self.lons, int_for_center=9) == (self.lats[10], self.lons[20])
+
+
+class TestProjectAboutExtremum:
     target_shape: tuple[int, int] = (161, 441)
     lats: np.ndarray = np.linspace(65.0, 25.0, 161)
     lons: np.ndarray = np.linspace(-100.0, 10.0, 441)
 
     def test_output_shape_is_n_km_by_n_km(self) -> None:
         mask = np.zeros(self.target_shape, dtype=np.int8)
-        mask[10, 20] = 2
         mask[8:13, 18:23] = 1
+        mask[10, 20] = 2
         field = np.random.default_rng(42).random(self.target_shape)
 
-        result = _project_data_about_extrema(
-            mask,
-            field,
-            lats=self.lats,
-            lons=self.lons,
-            max_km_extent=500,
-            grid_km_spacing=50,
-        )
+        result = _project_about_extremum(mask, field, self.lats, self.lons, 500, 50)
+
         n_km = len(np.arange(-500, 501, 50))
         assert result.shape == (n_km, n_km)
-
-    def test_returns_nan_when_no_centre(self) -> None:
-        result = _project_data_about_extrema(
-            np.zeros(self.target_shape, dtype=np.int8),
-            np.ones(self.target_shape),
-            lats=self.lats,
-            lons=self.lons,
-            max_km_extent=500,
-            grid_km_spacing=50,
-        )
-        assert np.all(np.isnan(result))
-
-    def test_raises_if_multiple_centres(self) -> None:
-        mask = np.zeros(self.target_shape, dtype=np.int8)
-        mask[10, 20] = 2
-        mask[50, 100] = 2  # second centre — invalid
-        field = np.ones(self.target_shape)
-
-        with pytest.raises(ValueError, match="There should only be one extrema"):
-            _project_data_about_extrema(
-                mask,
-                field,
-                lats=self.lats,
-                lons=self.lons,
-                max_km_extent=500,
-                grid_km_spacing=50,
-            )
 
     def test_centre_of_output_is_not_nan(self, load_mslp_data: xr.DataArray) -> None:
         msl_shape = load_mslp_data.isel(time=0).shape
@@ -76,34 +106,17 @@ class TestProjectDataAboutExtrema:
         mask[80, 200] = 2  # centre of the domain
         mask[78:83, 218:223] = 1
 
-        result = _project_data_about_extrema(
+        result = _project_about_extremum(
             mask,
             load_mslp_data.isel(time=0).values,
-            lats=load_mslp_data["latitude"].values,
-            lons=load_mslp_data["longitude"].values,
-            max_km_extent=1000,
-            grid_km_spacing=25,
+            load_mslp_data["latitude"].values,
+            load_mslp_data["longitude"].values,
+            1000,
+            25,
         )
+
         centre_idx = result.shape[0] // 2
         assert not np.isnan(result[centre_idx, centre_idx])
-
-    def test_custom_int_for_center(self, load_mslp_data: xr.DataArray) -> None:
-        msl_shape = load_mslp_data.isel(time=0).shape
-        mask = np.zeros(msl_shape, dtype=np.int8)
-        mask[80, 200] = 9  # centre of the domain
-        mask[78:83, 218:223] = 1
-
-        result = _project_data_about_extrema(
-            mask,
-            load_mslp_data.isel(time=0).values,
-            lats=load_mslp_data["latitude"].values,
-            lons=load_mslp_data["longitude"].values,
-            max_km_extent=1000,
-            grid_km_spacing=25,
-            int_for_center=9,
-        )
-        assert result.shape[0] > 0
-        assert not np.all(np.isnan(result))
 
     def test_extrema_near_antimeridian(self) -> None:
         lats = np.arange(-90, 90.1, 0.5)
@@ -112,14 +125,8 @@ class TestProjectDataAboutExtrema:
         mask[np.argmin(np.abs(lats - 50)), np.argmin(np.abs(lons - 179.5))] = 2
 
         # This used to raise a QhullError as every longitude was selected, including ones not visible in the projection
-        result = _project_data_about_extrema(
-            mask,
-            np.ones(mask.shape),
-            lats=lats,
-            lons=lons,
-            max_km_extent=1000,
-            grid_km_spacing=50,
-        )
+        result = _project_about_extremum(mask, np.ones(mask.shape), lats, lons, 1000, 50)
+
         np.testing.assert_allclose(result, 1.0)
 
 

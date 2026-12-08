@@ -38,6 +38,101 @@ if TYPE_CHECKING:
     from rojak.utilities.types import PandasDataFrame
 
 
+class CompositeInterpolation(StrEnum):
+    """Interpolation used to map data onto the km grid when compositing.
+
+    Used by :func:`composite_about_points` and :class:`CompositeAboutPoints`.
+
+    Attributes:
+        GRIDDATA: Linear interpolation in projected (km) space with :func:`scipy.interpolate.griddata`. Requires a
+            Delaunay triangulation per centre. Both methods are linear and neither conserves counts. Extrapolates
+            slightly beyond the native grid boundary, so the output has no NaN rim.
+        BILINEAR: Bilinear interpolation on the native lat/lon grid evaluated at the inverse-projected km grid points.
+            Uses the same projection and km grid as ``GRIDDATA`` and only differs in the interpolation stencil. It
+            is significantly faster. Returns ``NaN`` for km-grid points that fall outside the native lat/lon domain.
+            Requires monotonically ordered longitudes; a seam-crossing regional grid will raise.
+    """
+
+    GRIDDATA = "griddata"
+    BILINEAR = "bilinear"
+
+
+def _km_grid(max_km_extent: float, grid_km_spacing: float) -> np.ndarray:
+    """Symmetric km coordinates of a composite grid spanning ``[-max_km_extent, +max_km_extent]``.
+
+    Used for both the x and the y axis of the output grid.
+
+    Examples:
+        >>> _km_grid(100.0, 50.0)
+        array([-100.,  -50.,    0.,   50.,  100.])
+    """
+    return np.arange(-max_km_extent, max_km_extent + 1, grid_km_spacing)
+
+
+def _composite_output_dtype(dtype: np.dtype) -> np.dtype:
+    """Dtype of a composite of data of ``dtype``.
+
+    Interpolation produces fractional values, so integer input cannot keep its dtype.
+
+    Examples:
+        >>> _composite_output_dtype(np.dtype(np.int16))
+        dtype('float64')
+        >>> _composite_output_dtype(np.dtype(np.float32))
+        dtype('float32')
+    """
+    return dtype if np.issubdtype(dtype, np.floating) else np.dtype(np.float64)
+
+
+def _locate_centre(
+    extrema_mask: np.ndarray, lats: np.ndarray, lons: np.ndarray, *, int_for_center: int
+) -> tuple[float, float]:
+    """Latitude and longitude of the centre pixel (value ``int_for_center``) of a ``(lat, lon)`` extremum mask.
+
+    Returns:
+        ``(NaN, NaN)`` if the mask has no centre.
+
+    Raises:
+        ValueError: If the mask has more than one centre.
+
+    Examples:
+        >>> mask = np.array([[0, 2], [1, 0]])
+        >>> _locate_centre(mask, np.array([10.0, 20.0]), np.array([0.0, 5.0]), int_for_center=2)
+        (10.0, 5.0)
+    """
+    lat_indices, lon_indices = np.nonzero(extrema_mask == int_for_center)
+    if len(lat_indices) == 0:
+        return np.nan, np.nan
+    if len(lat_indices) != 1:
+        raise ValueError("There should only be one extrema per 2D slice")
+    return float(lats[lat_indices[0]]), float(lons[lon_indices[0]])
+
+
+def _project_about_centre(
+    data_values: np.ndarray,
+    km_coords: np.ndarray,
+    centre_lat: float,
+    centre_lon: float,
+    lats: np.ndarray,
+    lons: np.ndarray,
+    *,
+    interpolation: CompositeInterpolation,
+    is_lon_periodic: bool,
+    lat_lon_buffer: float,
+) -> np.ndarray:
+    """Re-project ``data_values`` of shape ``(lat, lon, *trailing)`` about one centre with ``interpolation``."""
+    match interpolation:
+        case CompositeInterpolation.GRIDDATA:
+            return project_about_centre(
+                data_values, km_coords, centre_lat, centre_lon, lats, lons, lat_lon_buffer, km_coords.size
+            )
+        case CompositeInterpolation.BILINEAR:
+            return bilinear_project_about_centre(
+                data_values, km_coords, centre_lat, centre_lon, lats, lons, is_lon_periodic=is_lon_periodic
+            )
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
 def _project_data_about_extrema(
     extrema_mask: np.ndarray,
     data_values: np.ndarray,
@@ -49,68 +144,31 @@ def _project_data_about_extrema(
     int_for_center: int = 2,
     lat_lon_buffer: float = 0.5,
 ) -> np.ndarray:
-    """Re-project a 2D data field onto a km-scale Cartesian grid centred on an extremum.
+    """Re-project a ``(lat, lon)`` field about the centre of an extremum mask with :func:`scipy.interpolate.griddata`.
 
-    Locates the extremum centre in ``extrema_mask``, constructs a WGS-84 orthographic projection
-    (:class:`pyproj.Proj`) anchored at that centre, and interpolates ``data_values`` from its native lat/lon grid
-    onto a regular ``(y_km, x_km)`` Cartesian grid using bilinear interpolation via
-    :func:`scipy.interpolate.griddata`.
-
-    The re-projection pipeline is:
-
-    1. Identify the centre pixel (value == ``int_for_center``) in ``extrema_mask``.
-    2. Build a symmetric km output grid spanning ``[-max_km_extent, +max_km_extent]``.
-    3. Use the inverse orthographic projection to find which lat/lon points fall within the output grid extent
-       (plus ``lat_lon_buffer``).
-    4. Use the forward projection to convert those native lat/lon points to km coordinates.
-    5. Interpolate the native data onto the regular km grid with :func:`scipy.interpolate.griddata`.
-
-    Intended to be called via :func:`xarray.apply_ufunc` with ``vectorize=True`` so that it operates on a single
-    ``(lat, lon)`` slice at a time.
-
-    Args:
-        extrema_mask (numpy.ndarray): Mask array of shape ``(lat, lon)`` and dtype ``int8``, using the
-            ``0 / 1 / 2`` encoding produced by :func:`~rojak.atmosphere.regions._stack_extrema`. The pixel with value
-            ``int_for_center`` is taken as the extremum centre.
-        data_values (numpy.ndarray): Geophysical field to re-project, of shape ``(lat, lon)``
-            (e.g. geopotential height, wind speed).
-        lats (numpy.ndarray): 1D array of latitude values in degrees, corresponding to axis 0 of
-            ``extrema_mask`` and ``data_values``.
-        lons (numpy.ndarray): 1D array of longitude values in degrees, corresponding to axis 1 of ``extrema_mask``
-            and ``data_values``.
-        max_km_extent (float): Half-width of the output Cartesian grid in kilometres. The grid spans
-            ``[-max_km_extent, +max_km_extent]`` in both x and y.
-        grid_km_spacing (float): Spacing between output grid points in kilometres.
-        int_for_center (int): Pixel value in ``extrema_mask`` that identifies the extremum centre.
-            Defaults to ``2``.
-        lat_lon_buffer (float): Extra margin in degrees added when subsetting the input lat/lon arrays before
-            interpolation, to avoid edge artefacts near the projection boundary. Defaults to ``0.5``.
+    Called via :func:`xarray.apply_ufunc` with ``vectorize=True``, so it gets one ``(lat, lon)`` slice at a time.
 
     Returns:
-        numpy.ndarray: Data field interpolated onto the symmetric km grid, of shape ``(n_km, n_km)`` where
-        ``n_km = len(np.arange(-max_km_extent, max_km_extent + 1, grid_km_spacing))``.
-        Returns an array filled with ``NaN`` if no extremum centre is found in ``extrema_mask``.
+        numpy.ndarray: Shape ``(n_km, n_km)``, see :func:`_km_grid`. All ``NaN`` if the mask has no centre.
 
     Raises:
-        ValueError: If more than one extremum centre pixel (i.e. pixels equal to ``int_for_center``) is found in
-        ``extrema_mask``.
+        ValueError: If the mask has more than one centre.
     """
-    km_coords = np.arange(-max_km_extent, max_km_extent + 1, grid_km_spacing)
-    n_km = len(km_coords)
-
-    # Identify the centres of extrema
-    lat_indices, lon_indices = np.nonzero(extrema_mask == int_for_center)
-    if len(lat_indices) == 0:
-        return np.full((n_km, n_km), np.nan)
-
-    if len(lat_indices) != 1:
-        raise ValueError("There should only be one extrema per 2D slice")
-
-    # lat is axis 0, lon is axis 1 -> due to order of input_core_dims
-    centre_lat = float(lats[lat_indices[0]])
-    centre_lon = float(lons[lon_indices[0]])
-
-    return project_about_centre(data_values, km_coords, centre_lat, centre_lon, lats, lons, lat_lon_buffer, n_km)
+    km_coords = _km_grid(max_km_extent, grid_km_spacing)
+    centre_lat, centre_lon = _locate_centre(extrema_mask, lats, lons, int_for_center=int_for_center)
+    if np.isnan(centre_lat):
+        return np.full((km_coords.size, km_coords.size), np.nan)
+    return _project_about_centre(
+        data_values,
+        km_coords,
+        centre_lat,
+        centre_lon,
+        lats,
+        lons,
+        interpolation=CompositeInterpolation.GRIDDATA,
+        is_lon_periodic=False,
+        lat_lon_buffer=lat_lon_buffer,
+    )
 
 
 def composite_about_extrema(
@@ -230,7 +288,7 @@ def composite_about_extrema(
         target_with_extrema_dim = target_with_extrema_dim.transpose(num_extrema_dim, lat_dim_name, lon_dim_name)
         extrema_data = extrema_data.transpose(num_extrema_dim, lat_dim_name, lon_dim_name)
 
-    km_coords = np.arange(-max_km_extent, max_km_extent + 1, grid_km_spacing)
+    km_coords = _km_grid(max_km_extent, grid_km_spacing)
     n_km = len(km_coords)
 
     composited_data: xr.DataArray = xr.apply_ufunc(
@@ -274,19 +332,9 @@ def composite_about_extrema(
     return composited_data.assign_coords(coords)
 
 
-class CompositeInterpolation(StrEnum):
-    """Interpolation used by :class:`CompositeAboutPoints` to map data onto the km grid.
-
-    Attributes:
-        GRIDDATA: Linear interpolation in projected (km) space with :func:`scipy.interpolate.griddata`. This is the
-            same scheme as :func:`composite_about_extrema` but requires a Delaunay triangulation per centre.
-        BILINEAR: Bilinear interpolation on the native lat/lon grid evaluated at the inverse-projected km grid points.
-            Uses the same projection and km grid as ``GRIDDATA`` and only differs in the interpolation stencil. It
-            is significantly faster.
-    """
-
-    GRIDDATA = "griddata"
-    BILINEAR = "bilinear"
+def _coordinate_as_dask(values: np.ndarray) -> da.Array:
+    """Wrap a 1D coordinate as a single chunk dask array, so the graph stores it once instead of once per task."""
+    return da.from_array(values, chunks=-1)  # pyright: ignore[reportArgumentType]  # signature mismatch in the dask stubs
 
 
 class _LayoutColumn(StrEnum):
@@ -434,24 +482,17 @@ def _composite_block_about_points(
     for i, (centre_lat, centre_lon, group_index, other_index) in enumerate[tuple[int, int, int, int]](
         zip(centres[:, 0], centres[:, 1], group_indices, other_indices, strict=True)
     ):
-        data_values: np.ndarray = field_block[group_index, other_index]
-        match interpolation:
-            case CompositeInterpolation.BILINEAR:
-                result[i] = bilinear_project_about_centre(
-                    data_values,
-                    km_coords,
-                    float(centre_lat),
-                    float(centre_lon),
-                    lats,
-                    lons,
-                    is_lon_periodic=is_lon_periodic,
-                )
-            case CompositeInterpolation.GRIDDATA:
-                result[i] = project_about_centre(
-                    data_values, km_coords, float(centre_lat), float(centre_lon), lats, lons, lat_lon_buffer, n_km
-                )
-            case _ as unreachable:
-                assert_never(unreachable)
+        result[i] = _project_about_centre(
+            field_block[group_index, other_index],
+            km_coords,
+            float(centre_lat),
+            float(centre_lon),
+            lats,
+            lons,
+            interpolation=interpolation,
+            is_lon_periodic=is_lon_periodic,
+            lat_lon_buffer=lat_lon_buffer,
+        )
     return result
 
 
@@ -741,7 +782,7 @@ class CompositeAboutPoints:
                 [lat_column, lon_column, _LayoutColumn.LOCAL_GROUP_INDEX, _LayoutColumn.OTHER_INDEX]
             ).astype(np.float64),
             centre_coords=centre_coords,
-            km_coords=np.arange(-max_km_extent, max_km_extent + 1, grid_km_spacing),
+            km_coords=_km_grid(max_km_extent, grid_km_spacing),
             interpolation=CompositeInterpolation(interpolation),
             lat_lon_buffer=lat_lon_buffer,
         )
@@ -761,7 +802,7 @@ class CompositeAboutPoints:
             ValueError: If the dimensions or coordinates of ``field`` do not match the template.
         """
         self.grid.check_matches(field)
-        out_dtype = field.dtype if np.issubdtype(field.dtype, np.floating) else np.dtype(np.float64)
+        out_dtype = _composite_output_dtype(field.dtype)
         return xr.DataArray(
             self._composite_blocks(self.grid.to_group_major(field), out_dtype),
             dims=(self.centre_dim_name, "y_km", "x_km"),
@@ -792,9 +833,9 @@ class CompositeAboutPoints:
             "ck",
             field_per_block,
             "czab",
-            da.from_array(self.grid.lats, chunks=-1),  # pyright: ignore[reportArgumentType]
+            _coordinate_as_dask(self.grid.lats),
             "a",
-            da.from_array(self.grid.lons, chunks=-1),  # pyright: ignore[reportArgumentType]
+            _coordinate_as_dask(self.grid.lons),
             "b",
             new_axes={"y": n_km, "x": n_km},
             adjust_chunks={"c": tuple(self.block_sizes)},
@@ -894,8 +935,9 @@ def composite_about_points(
         max_centres_per_task (int): Maximum number of centres in a single output block. Bounds the memory of each
             task to roughly ``max_centres_per_task * n_km**2 * 8`` bytes. Defaults to ``500``.
         centre_dim_name (str): Name of the output dimension indexing the centres. Defaults to ``"n_centre"``.
-        lat_lon_buffer (float): Only used by :attr:`CompositeInterpolation.GRIDDATA`. See
-            :func:`_project_data_about_extrema`. Defaults to ``0.5``.
+        lat_lon_buffer (float): Extra margin in degrees added when subsetting the input lat/lon arrays before
+            interpolation, to avoid edge artefacts near the projection boundary. Only used by
+            :attr:`CompositeInterpolation.GRIDDATA`. Defaults to ``0.5``.
 
     Returns:
         xr.DataArray: Dask-backed composited field with dimensions ``(centre_dim_name, y_km, x_km)`` and
