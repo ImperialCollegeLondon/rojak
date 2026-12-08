@@ -246,7 +246,7 @@ class TestCompositeAboutExtrema:
     def test_is_only_extrema_region_applies_where(
         self, dummy_target_data: xr.DataArray, dummy_extrema_data: xr.DataArray, mocker: "MockerFixture"
     ) -> None:
-        mock_where = mocker.patch.object(xr.DataArray, "where")
+        mock_where = mocker.patch.object(xr.DataArray, "where", autospec=True, side_effect=xr.DataArray.where)
         composite_about_extrema(dummy_target_data, dummy_extrema_data, is_only_extrema_region=True)
 
         mock_where.assert_called_once()
@@ -954,3 +954,130 @@ class TestCompositeAboutPoints:
             composite(load_mslp_data.isel(time=slice(1, None)))
         with pytest.raises(ValueError, match="Expected target_data to have dimensions"):
             composite(load_mslp_data.expand_dims(level=[1.0]))
+
+
+class TestCompositeAboutExtremaTrailingDims:
+    """Vertical levels and xr.Dataset input, matched against the 2D call per level and per variable."""
+
+    lats: np.ndarray = np.arange(30.0, 70.01, 0.5)
+    lons: np.ndarray = np.arange(-40.0, 20.01, 0.5)
+    times: np.ndarray = np.array(["2025-12-29T00", "2025-12-29T06"], dtype="datetime64[h]")
+    levels: np.ndarray = np.array([850.0, 500.0, 300.0])
+    names: tuple[str, ...] = ("geopotential", "temperature", "u_wind")
+    # (latitude index, longitude index) of the centre of each extremum on the lats/lons grid above
+    centre_indices: tuple[tuple[int, int], ...] = ((40, 60), (25, 30))
+    max_km_extent: float = 1000.0
+    grid_km_spacing: float = 50.0
+    chunk_cases = (
+        pytest.param({"latitude": 20, "longitude": 50}, id="lat_lon"),
+        pytest.param({"pressure_level": 1}, id="level"),
+        pytest.param({"pressure_level": 2, "latitude": 40, "longitude": 15}, id="level_lat_lon"),
+    )
+
+    @classmethod
+    def _extrema(cls) -> xr.DataArray:
+        # Extrema at different times, so each one selects a different time step
+        return _extrema_mask(cls.lats, cls.lons, cls.times[::-1], cls.centre_indices)
+
+    @classmethod
+    def _dataset(cls, *, with_levels: bool) -> xr.Dataset:
+        rng = np.random.default_rng(42)
+        dims: tuple[str, ...] = ("time", "latitude", "longitude")
+        shape: tuple[int, ...] = (cls.times.size, cls.lats.size, cls.lons.size)
+        coords: dict[str, np.ndarray] = {"time": cls.times, "latitude": cls.lats, "longitude": cls.lons}
+        if with_levels:
+            dims = ("time", "pressure_level", "latitude", "longitude")
+            shape = (cls.times.size, cls.levels.size, cls.lats.size, cls.lons.size)
+            coords["pressure_level"] = cls.levels
+        return xr.Dataset({name: xr.DataArray(rng.normal(size=shape), dims=dims, coords=coords) for name in cls.names})
+
+    def _composite[T: (xr.DataArray, xr.Dataset)](
+        self,
+        target: T,
+        *,
+        vert_dim_name: str | None = "pressure_level",
+        interpolation: CompositeInterpolation = CompositeInterpolation.GRIDDATA,
+    ) -> T:
+        return composite_about_extrema(
+            target,
+            self._extrema(),
+            vert_dim_name=vert_dim_name,
+            interpolation=interpolation,
+            max_km_extent=self.max_km_extent,
+            grid_km_spacing=self.grid_km_spacing,
+        )
+
+    def _assert_matches_per_level(
+        self,
+        result: xr.DataArray,
+        target: xr.DataArray,
+        interpolation: CompositeInterpolation = CompositeInterpolation.GRIDDATA,
+    ) -> None:
+        """Compare with each level composited separately by the two dimensional call."""
+        expected = np.stack(
+            [
+                self._composite(
+                    target.sel(pressure_level=level, drop=True), vert_dim_name=None, interpolation=interpolation
+                ).to_numpy()
+                for level in self.levels
+            ],
+            axis=1,
+        )
+        actual = result.compute().transpose("n_extrema", "pressure_level", "y_km", "x_km").to_numpy()
+        np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-12, equal_nan=True)
+
+    @pytest.mark.parametrize("interpolation", list(CompositeInterpolation))
+    def test_each_interpolation_matches_each_level_separately(self, interpolation: CompositeInterpolation) -> None:
+        target = self._dataset(with_levels=True)["temperature"]
+        result = self._composite(target, interpolation=interpolation)
+        np.testing.assert_array_equal(result["pressure_level"].to_numpy(), self.levels)
+        self._assert_matches_per_level(result, target, interpolation=interpolation)
+
+    @pytest.mark.parametrize("chunks", chunk_cases)
+    def test_chunked_dataarray_matches_single_chunk(self, chunks: dict[str, int]) -> None:
+        target = self._dataset(with_levels=True)["temperature"]
+        self._assert_matches_per_level(self._composite(target.chunk(chunks)), target)
+
+    @pytest.mark.parametrize("chunks", [pytest.param(None, id="unchunked"), *chunk_cases])
+    def test_dataset_matches_each_variable_and_level_separately(self, chunks: dict[str, int] | None) -> None:
+        dataset = self._dataset(with_levels=True)
+        result = self._composite(dataset if chunks is None else dataset.chunk(chunks))
+        assert isinstance(result, xr.Dataset)
+        assert set(result.data_vars) == set(self.names)
+        for name in self.names:
+            self._assert_matches_per_level(result[name], dataset[name])
+
+    def test_dataset_with_one_variable_chunked_matches_each_variable_separately(self) -> None:
+        dataset = self._dataset(with_levels=True)
+        mixed = dataset.assign(temperature=dataset["temperature"].chunk({"latitude": 30, "longitude": 45}))
+        result = self._composite(mixed)
+        assert isinstance(result, xr.Dataset)
+        for name in self.names:
+            self._assert_matches_per_level(result[name], dataset[name])
+
+    def test_dataset_of_two_dimensional_fields_matches_each_variable(self) -> None:
+        dataset = self._dataset(with_levels=False)
+        result = self._composite(dataset, vert_dim_name=None)
+        assert isinstance(result, xr.Dataset)
+        for name in self.names:
+            expected = self._composite(dataset[name], vert_dim_name=None).to_numpy()
+            np.testing.assert_allclose(result[name].to_numpy(), expected, rtol=1e-10, equal_nan=True)
+
+    def test_raises_if_variables_have_different_dimensions(self) -> None:
+        with_levels = self._dataset(with_levels=True)
+        without_levels = self._dataset(with_levels=False)
+        dataset = xr.Dataset({"geopotential": with_levels["geopotential"], "u_wind": without_levels["u_wind"]})
+        with pytest.raises(ValueError, match="dimensions"):
+            self._composite(dataset)
+
+
+# Time steps of the padded scenarios. Each scenario maps every extremum to the index of its time step.
+_PADDED_TIMES: np.ndarray = np.array(
+    ["2025-12-29T00", "2025-12-29T06", "2025-12-29T12", "2025-12-29T18"], dtype="datetime64[h]"
+)
+_PADDED_SCENARIOS: dict[str, tuple[int, ...]] = {
+    "one_per_step": (2, 0, 1),  # the fourth time step has no extrema
+    "several_per_step": (0, 2, 0, 0, 2),  # time steps 1 and 3 have no extrema
+    "one_extremum": (2,),  # three of the four time steps have no extrema
+    "outlier_step": (1, 0, 1, 1, 1, 1, 1, 1, 2),  # time step 1 has seven extrema, the others have one each
+}

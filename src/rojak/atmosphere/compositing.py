@@ -18,7 +18,7 @@ import functools
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, assert_never
+from typing import TYPE_CHECKING, Any, assert_never, overload
 
 import dask.array as da
 import dask.dataframe as dd
@@ -146,12 +146,12 @@ def _project_data_about_extrema(
     int_for_center: int = 2,
     lat_lon_buffer: float = 0.5,
 ) -> np.ndarray:
-    """Re-project a ``(lat, lon)`` field about the centre of an extremum mask with ``interpolation``.
+    """Re-project a ``(lat, lon, *trailing)`` field about the centre of a ``(lat, lon)`` extremum mask.
 
-    Called via :func:`xarray.apply_ufunc` with ``vectorize=True``, so it gets one ``(lat, lon)`` slice at a time.
+    Called via :func:`xarray.apply_ufunc` with ``vectorize=True``, so it gets one extremum at a time.
 
     Returns:
-        numpy.ndarray: Shape ``(n_km, n_km)``, see :func:`_km_grid`. All ``NaN`` if the mask has no centre.
+        numpy.ndarray: Shape ``(n_km, n_km, *trailing)``, see :func:`_km_grid`. All ``NaN`` if the mask has no centre.
 
     Raises:
         ValueError: If the mask has more than one centre.
@@ -159,7 +159,7 @@ def _project_data_about_extrema(
     km_coords = _km_grid(max_km_extent, grid_km_spacing)
     centre_lat, centre_lon = _locate_centre(extrema_mask, lats, lons, int_for_center=int_for_center)
     if np.isnan(centre_lat):
-        return np.full((km_coords.size, km_coords.size), np.nan)
+        return np.full((km_coords.size, km_coords.size, *data_values.shape[2:]), np.nan)
     return _project_about_centre(
         data_values,
         km_coords,
@@ -173,8 +173,54 @@ def _project_data_about_extrema(
     )
 
 
+class _ScratchDims(StrEnum):
+    """Temporary dimensions used inside :func:`composite_about_extrema`. None of them appear in its output.
+
+    Attributes:
+        VARIABLE: Holds the data variables of an :class:`xarray.Dataset` stacked into one array.
+    """
+
+    VARIABLE = "variable"
+
+
+@overload
 def composite_about_extrema(
     target_data: xr.DataArray,
+    extrema_data: xr.DataArray,
+    *,
+    time_dim_name: str = ...,
+    num_extrema_dim: str = ...,
+    lat_dim_name: str = ...,
+    lon_dim_name: str = ...,
+    vert_dim_name: str | None = ...,
+    max_km_extent: float = ...,
+    grid_km_spacing: float = ...,
+    int_for_center: int = ...,
+    is_only_extrema_region: bool = ...,
+    interpolation: CompositeInterpolation = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def composite_about_extrema(
+    target_data: xr.Dataset,
+    extrema_data: xr.DataArray,
+    *,
+    time_dim_name: str = ...,
+    num_extrema_dim: str = ...,
+    lat_dim_name: str = ...,
+    lon_dim_name: str = ...,
+    vert_dim_name: str | None = ...,
+    max_km_extent: float = ...,
+    grid_km_spacing: float = ...,
+    int_for_center: int = ...,
+    is_only_extrema_region: bool = ...,
+    interpolation: CompositeInterpolation = ...,
+) -> xr.Dataset: ...
+
+
+def composite_about_extrema(
+    target_data: xr.DataArray | xr.Dataset,
     extrema_data: xr.DataArray,
     *,
     time_dim_name: str = "time",
@@ -187,7 +233,7 @@ def composite_about_extrema(
     int_for_center: int = 2,
     is_only_extrema_region: bool = False,
     interpolation: CompositeInterpolation = CompositeInterpolation.GRIDDATA,
-) -> xr.DataArray:
+) -> xr.DataArray | xr.Dataset:
     """Composite a geophysical field onto a common km-scale grid centred on each extremum.
 
     For every extremum recorded in ``extrema_data``, the corresponding timestep of ``target_data`` is extracted and
@@ -195,13 +241,18 @@ def composite_about_extrema(
     projection. The result is a stack of re-projected fields - one per extremum - that can subsequently be averaged
     to produce a mean composite structure.
 
-    Optionally supports a vertical dimension, in which case the re-projection is applied independently at each
-    level via :func:`xarray.apply_ufunc` with ``vectorize=True``.
+    Optionally supports a vertical dimension. If ``extrema_data`` has no vertical dimension, all levels share one
+    centre and one projection. Otherwise each level is re-projected about its own centre. The data variables of an
+    :class:`xarray.Dataset` also share one projection.
+
+    If ``target_data`` is a dask array, the latitude, longitude, shared vertical and variable dimensions are rechunked
+    to a single chunk each.
 
     Args:
-        target_data (xr.DataArray): Geophysical field to composite. Must contain at minimum the dimensions
-            ``lat_dim_name``, ``lon_dim_name``, and ``time_dim_name``. If ``vert_dim_name`` is provided, that
-            dimension must also be present.
+        target_data (xr.DataArray | xr.Dataset): Geophysical field to composite. Must contain at minimum the
+            dimensions ``lat_dim_name``, ``lon_dim_name``, and ``time_dim_name``. If ``vert_dim_name`` is provided,
+            that dimension must also be present. If it is an :class:`xarray.Dataset`, every data variable must have
+            the same dimensions.
         extrema_data (xr.DataArray): Per-extremum mask array, as returned by
             :func:`~rojak.atmosphere.regions.identify_and_stack_circular_extrema`. Must contain: 1) Dimensions
             ``num_extrema_dim``, ``lat_dim_name``, ``lon_dim_name``, and 2) a ``time`` coordinate indexed by
@@ -221,7 +272,7 @@ def composite_about_extrema(
             ``[-max_km_extent, +max_km_extent]`` in both x and y. Defaults to ``2000``.
         grid_km_spacing (float): Spacing between output grid points in kilometres. Defaults to ``25``.
         int_for_center (int): Pixel value in ``extrema_data`` that marks an extremum centre.
-            Forwarded to :func:`_project_data_about_extrema`. Defaults to ``2``.
+            Forwarded to :func:`_locate_centre`. Defaults to ``2``.
         is_only_extrema_region (bool): If ``True``, pixels in ``target_data`` that fall outside the labelled
             extremum region (i.e. where ``extrema_data == 0``) are masked to ``NaN`` before compositing.
             Defaults to ``False``.
@@ -229,8 +280,10 @@ def composite_about_extrema(
             :class:`CompositeInterpolation`. Defaults to :attr:`CompositeInterpolation.GRIDDATA`.
 
     Returns:
-        xr.DataArray: Composited field with dimensions ``(n_extrema, [vert_dim_name,] y_km, x_km)``. Its dtype is that
-        of ``target_data`` if it is a floating point type, otherwise ``float64``. It has the coordinates:
+        xr.DataArray | xr.Dataset: Composited field with dimensions ``(n_extrema, [vert_dim_name,] y_km, x_km)``, of
+        the same type as ``target_data``. Its dtype is that of ``target_data`` if it is a floating point type,
+        otherwise ``float64``. For an :class:`xarray.Dataset`, this is the dtype the data variables are promoted to
+        when stacked together. It has the coordinates:
 
         - ``n_extrema`` - integer index for each extremum.
         - ``time`` - source timestamp of each extremum, attached to
@@ -248,6 +301,90 @@ def composite_about_extrema(
         ValueError: If ``num_extrema_dim`` of ``extrema_data`` has size ``0``, i.e. there are no extrema.
         ValueError: If ``time_dim_name`` is absent from ``target_data`` or from the coordinates of ``extrema_data``.
         ValueError: If ``num_extrema_dim`` is not a dimension of ``extrema_data[time_dim_name]``.
+        ValueError: If ``target_data`` is an :class:`xarray.Dataset` whose data variables have different dimensions.
+    """
+    _check_extrema_inputs(
+        target_data,
+        extrema_data,
+        time_dim_name=time_dim_name,
+        num_extrema_dim=num_extrema_dim,
+        lat_dim_name=lat_dim_name,
+        lon_dim_name=lon_dim_name,
+        vert_dim_name=vert_dim_name,
+    )
+
+    is_dataset: bool = isinstance(target_data, xr.Dataset)
+    target_array: xr.DataArray = _stack_data_variables(target_data) if is_dataset else target_data
+
+    # Dims after (lat, lon) that share one centre, so are re-projected together
+    shared_dims: list[str] = []
+    loop_dims: list[str] = [num_extrema_dim]
+    if vert_dim_name is not None:
+        (loop_dims if vert_dim_name in extrema_data.dims else shared_dims).append(vert_dim_name)
+    if is_dataset:
+        shared_dims.append(_ScratchDims.VARIABLE)
+    field_core_dims: list[str] = [lat_dim_name, lon_dim_name, *shared_dims]
+
+    extrema_times: np.ndarray = extrema_data[time_dim_name].to_numpy()
+    target_with_extrema_dim: xr.DataArray = (
+        target_array.sel({time_dim_name: extrema_times})
+        .assign_coords({time_dim_name: extrema_data[num_extrema_dim].to_numpy()})
+        .rename({time_dim_name: num_extrema_dim})
+    )
+    if is_only_extrema_region:
+        target_with_extrema_dim = target_with_extrema_dim.where(extrema_data > 0)
+
+    km_coords = _km_grid(max_km_extent, grid_km_spacing)
+    output_dtype: np.dtype = _composite_output_dtype(target_array.dtype)
+
+    composited_data: xr.DataArray = xr.apply_ufunc(
+        _project_data_about_extrema,
+        _as_single_chunk(extrema_data, [lat_dim_name, lon_dim_name]),
+        _as_single_chunk(target_with_extrema_dim, field_core_dims),
+        kwargs={
+            "lats": target_array[lat_dim_name].to_numpy(),
+            "lons": target_array[lon_dim_name].to_numpy(),
+            "max_km_extent": max_km_extent,
+            "grid_km_spacing": grid_km_spacing,
+            "int_for_center": int_for_center,
+            "interpolation": CompositeInterpolation(interpolation),
+            "is_lon_periodic": is_periodic_longitude(target_array[lon_dim_name].to_numpy()),
+        },
+        input_core_dims=[[lat_dim_name, lon_dim_name], field_core_dims],
+        output_core_dims=[["y_km", "x_km", *shared_dims]],
+        dask="parallelized",
+        vectorize=True,
+        output_dtypes=[output_dtype],
+        dask_gufunc_kwargs={"output_sizes": {"y_km": km_coords.size, "x_km": km_coords.size}},
+    ).transpose(*loop_dims, *shared_dims, "y_km", "x_km")
+
+    coords = {
+        num_extrema_dim: extrema_data[num_extrema_dim],
+        "time": (num_extrema_dim, extrema_times),
+        "y_km": km_coords,
+        "x_km": km_coords,
+    }
+    if vert_dim_name is not None:
+        coords[vert_dim_name] = target_array[vert_dim_name]
+    composited_data = composited_data.assign_coords(coords)
+
+    return composited_data.to_dataset(dim=_ScratchDims.VARIABLE) if is_dataset else composited_data
+
+
+def _check_extrema_inputs(
+    target_data: xr.DataArray | xr.Dataset,
+    extrema_data: xr.DataArray,
+    *,
+    time_dim_name: str,
+    num_extrema_dim: str,
+    lat_dim_name: str,
+    lon_dim_name: str,
+    vert_dim_name: str | None,
+) -> None:
+    """Check that the inputs of :func:`composite_about_extrema` have the dimensions and coordinates it needs.
+
+    Raises:
+        ValueError: See :func:`composite_about_extrema`.
     """
     if not set(target_data.dims).issuperset({lat_dim_name, lon_dim_name}) or not set(extrema_data.dims).issuperset(
         {lat_dim_name, lon_dim_name}
@@ -272,71 +409,29 @@ def composite_about_extrema(
     if num_extrema_dim not in extrema_data[time_dim_name].dims:
         raise ValueError(f"Expected '{num_extrema_dim}' to be in extrema_data[time_dim_name].dims")
 
-    target_with_extrema_dim: xr.DataArray = (
-        target_data.sel(indexers={time_dim_name: extrema_data[time_dim_name].values})
-        .assign_coords(coords={time_dim_name: extrema_data[num_extrema_dim].values})
-        .rename({time_dim_name: num_extrema_dim})
-    )
-    if is_only_extrema_region:
-        target_with_extrema_dim = target_with_extrema_dim.where(extrema_data > 0)
-    extrema_times = extrema_data[time_dim_name].values
 
-    # Ensure that dimensions are in the same order for the apply_ufunc() method
-    if vert_dim_name is not None:
-        target_with_extrema_dim = target_with_extrema_dim.transpose(
-            num_extrema_dim, vert_dim_name, lat_dim_name, lon_dim_name
-        )
-        if vert_dim_name not in extrema_data.dims:
-            extrema_data = extrema_data.expand_dims({vert_dim_name: target_data[vert_dim_name]})
-        extrema_data = extrema_data.transpose(num_extrema_dim, vert_dim_name, lat_dim_name, lon_dim_name)
-    else:
-        target_with_extrema_dim = target_with_extrema_dim.transpose(num_extrema_dim, lat_dim_name, lon_dim_name)
-        extrema_data = extrema_data.transpose(num_extrema_dim, lat_dim_name, lon_dim_name)
+def _stack_data_variables(dataset: xr.Dataset) -> xr.DataArray:
+    """Stack the data variables of a dataset along :attr:`_ScratchDims.VARIABLE`, promoting them to a common dtype.
 
-    km_coords = _km_grid(max_km_extent, grid_km_spacing)
-    n_km = len(km_coords)
-
-    composited_data: xr.DataArray = xr.apply_ufunc(
-        _project_data_about_extrema,
-        extrema_data,
-        target_with_extrema_dim,
-        kwargs={
-            "lats": target_data[lat_dim_name].values,
-            "lons": target_data[lon_dim_name].values,
-            "max_km_extent": max_km_extent,
-            "grid_km_spacing": grid_km_spacing,
-            "int_for_center": int_for_center,
-            "interpolation": CompositeInterpolation(interpolation),
-            "is_lon_periodic": is_periodic_longitude(target_data[lon_dim_name].to_numpy()),
-        },
-        input_core_dims=[
-            [lat_dim_name, lon_dim_name],  # mask
-            [lat_dim_name, lon_dim_name],  # field
-        ],
-        output_core_dims=[
-            ["y_km", "x_km"],
-        ],
-        dask="parallelized",
-        vectorize=True,
-        output_dtypes=[_composite_output_dtype(target_data.dtype)],
-        dask_gufunc_kwargs={
-            "output_sizes": {
-                "y_km": n_km,
-                "x_km": n_km,
-            }
-        },
-    )
-
-    coords = {
-        "n_extrema": extrema_data["n_extrema"],
-        "time": ("n_extrema", extrema_times),
-        "y_km": km_coords,
-        "x_km": km_coords,
+    Raises:
+        ValueError: If the data variables do not all have the same dimensions.
+    """
+    dims_of_variables: dict[str, set[str]] = {
+        str(name): {str(dim) for dim in variable.dims} for name, variable in dataset.data_vars.items()
     }
-    if vert_dim_name is not None:
-        coords[vert_dim_name] = target_data[vert_dim_name]
+    if len({frozenset(dims) for dims in dims_of_variables.values()}) > 1:
+        raise ValueError(
+            "Expected every data variable of target_data to have the same dimensions, so that they can be composited "
+            f"together. Composite the variables separately instead. Got {dims_of_variables}"
+        )
+    return dataset.to_dataarray(dim=_ScratchDims.VARIABLE)
 
-    return composited_data.assign_coords(coords)
+
+def _as_single_chunk(array: xr.DataArray, dims: Sequence[str]) -> xr.DataArray:
+    """Rechunk ``dims`` of a dask-backed array to a single chunk each. A numpy-backed array is returned unchanged."""
+    if array.chunks is None:
+        return array
+    return array.chunk(dict.fromkeys(dims, -1))
 
 
 def _coordinate_as_dask(values: np.ndarray) -> da.Array:
