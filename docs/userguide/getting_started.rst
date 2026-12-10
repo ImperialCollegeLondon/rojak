@@ -284,8 +284,14 @@ the ``~/iata_raw`` folder into the ``~/processed_iata`` folder, the command woul
 
 ``-i`` is either a directory or a single CSV file. If it is a directory, ``-g`` is required: it is a glob pattern,
 relative to ``-i``, that selects the files to preprocess. If it is a single file, omit ``-g``. If ``-o`` is omitted, the
-parquet files are written into the input directory or, when ``-i`` is a single file, into the directory that contains
-it.
+output is written into the input directory or, when ``-i`` is a single file, into the directory that contains it.
+
+All the input files are combined into one parquet dataset, a folder of parquet files, inside the output directory. Without
+clustering it is named ``unclustered-iata-data.parquet``. With clustering it is named after the clustering parameters,
+for example ``clustered-n_3-50_km-10_mins-1000_ft-peak_0_20.parquet``, so that runs with different parameters sit side
+by side. The distance, time and altitude in the name are rounded to whole numbers and the threshold to two decimals, and
+``no_alt`` replaces the altitude part when altitude is ignored. Running again with parameters that give the same name
+replaces the earlier output.
 
 Adding ``--cluster`` groups the reports that are close together in space, time and, optionally, altitude into clusters.
 Only reports whose condition value is strictly greater than the threshold (``>``) are clustered. ``--condition-column``
@@ -311,8 +317,8 @@ includes every report whose condition value is not above the threshold. Clusteri
 memory at once, so it needs enough memory for them.
 
 The same preprocessing is available from Python through
-:py:class:`rojak.datalib.iata.IataObsPreprocessor`, which takes the clustering parameters as a
-:py:class:`rojak.datalib.iata.ClusteringConfig`. The following is the clustering example above, written
+:py:class:`~rojak.datalib.iata.turbulence_aware.IataObsPreprocessor`, which takes the clustering parameters as a
+:py:class:`~rojak.datalib.iata.turbulence_aware.ClusteringConfig`. The following is the clustering example above, written
 in Python. Leave out ``clustering`` to skip clustering. Writing parquet needs ``pyarrow``, which the ``amdar`` and
 ``cli`` extras install.
 
