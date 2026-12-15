@@ -42,7 +42,9 @@ from rojak.core._coverage import (
     trim_observations,
     usable_window,
 )
+from rojak.core.constants import LONGITUDE_PERIOD, MAX_LONGITUDE
 from rojak.core.indexing import is_periodic_longitude, nearest_index, nearest_index_periodic
+from rojak.core.longitude import wrap_longitude
 from rojak.utilities.types import Limits
 
 if TYPE_CHECKING:
@@ -61,8 +63,6 @@ _N_UNLOCATED = "n_unlocated"
 _UNLOCATED = -1
 # Two points are needed along level, latitude and longitude to know where the grid ends
 _MIN_POINTS_ALONG_AXIS = 2
-_LONGITUDE_PERIOD = 360.0
-_HALF_LONGITUDE_PERIOD = 180.0
 
 
 @runtime_checkable
@@ -119,9 +119,9 @@ def _in_longitude_convention(lons: "NDArray", coordinate: "NDArray") -> "NDArray
     the seam, e.g. 359.9 is not within half a cell of 0.
     """
     if coordinate.min() < 0:
-        return np.mod(lons + _HALF_LONGITUDE_PERIOD, _LONGITUDE_PERIOD) - _HALF_LONGITUDE_PERIOD
-    if coordinate.max() > _HALF_LONGITUDE_PERIOD:
-        return np.mod(lons, _LONGITUDE_PERIOD)
+        return wrap_longitude(lons, -MAX_LONGITUDE)
+    if coordinate.max() > MAX_LONGITUDE:
+        return wrap_longitude(lons, 0.0)
     return lons
 
 
@@ -163,7 +163,7 @@ def _locate_partition(
 
     if locator.is_longitude_periodic:
         # A global grid has no edge, so every longitude is on it
-        indices.append(nearest_index_periodic(longitudes, lons[rows], period=_LONGITUDE_PERIOD))
+        indices.append(nearest_index_periodic(longitudes, lons[rows], period=LONGITUDE_PERIOD))
     else:
         lon_index, is_within = _nearest_within_edges(longitudes, _in_longitude_convention(lons[rows], longitudes))
         indices.append(lon_index)

@@ -14,7 +14,6 @@ from rojak.atmosphere._compositing_kernels import (
     bilinear_project_about_centre,
     is_periodic_longitude,
     project_about_centre,
-    wrap_longitude_offset,
 )
 
 if TYPE_CHECKING:
@@ -31,53 +30,6 @@ def expected_on_km_grid(centre_lat: float, centre_lon: float, km_coords: np.ndar
     ortho = pyproj.Proj(proj="ortho", lat_0=centre_lat, lon_0=centre_lon, units="km", ellps="WGS84")
     lons, lats = ortho(x_km, y_km, inverse=True)
     return smooth_field_on_sphere(lats, lons)
-
-
-class TestWrapLongitudeOffset:
-    @pytest.mark.parametrize(
-        ("offset", "expected"),
-        [
-            (0.0, 0.0),
-            (179.5, 179.5),
-            (180.0, -180.0),
-            (-180.0, -180.0),
-            (-190.0, 170.0),
-            (350.0, -10.0),
-            (-350.0, 10.0),
-            (720.0, 0.0),
-        ],
-    )
-    def test_wrapped_values_relative_to_zero(self, offset: float, expected: float) -> None:
-        np.testing.assert_allclose(wrap_longitude_offset(np.array([offset]), 0.0), [expected])
-
-    @pytest.mark.parametrize(
-        ("lons", "relative_to", "expected"),
-        [
-            pytest.param([170.0, 179.5, -180.0, -175.0], 175.0, [-5.0, 4.5, 5.0, 10.0], id="across_antimeridian"),
-            pytest.param([175.0, -175.0], -178.0, [-7.0, 3.0], id="across_antimeridian_negative_reference"),
-            pytest.param([355.0, 0.0, 5.0], 2.0, [-7.0, -2.0, 3.0], id="across_0_360_seam"),
-            pytest.param([358.0, 0.0, 2.0], 0.0, [-2.0, 0.0, 2.0], id="reference_on_0_360_seam"),
-            pytest.param([170.0, 190.0], -175.0, [-15.0, 5.0], id="lons_0_to_360_negative_reference"),
-            pytest.param([-10.0, 10.0], 355.0, [-5.0, 15.0], id="lons_-180_to_180_reference_above_180"),
-        ],
-    )
-    def test_wrapped_values(self, lons: list[float], relative_to: float, expected: list[float]) -> None:
-        np.testing.assert_allclose(wrap_longitude_offset(np.array(lons), relative_to), expected)
-
-    @pytest.mark.parametrize("relative_to", [0.0, 175.0, -178.0, 359.0])
-    def test_output_in_range(self, relative_to: float) -> None:
-        half_circle: float = 180
-        wrapped = wrap_longitude_offset(np.linspace(-1000, 1000, 2001), relative_to)
-        assert (wrapped >= -half_circle).all()
-        assert (wrapped < half_circle).all()
-
-    @pytest.mark.parametrize("relative_to", [0.0, 175.0, -178.0, 359.0])
-    def test_independent_of_longitude_convention(self, relative_to: float) -> None:
-        lons_180 = np.arange(-180, 180, 0.5)
-        lons_360 = np.where(lons_180 < 0, lons_180 + 360, lons_180)
-        np.testing.assert_allclose(
-            wrap_longitude_offset(lons_180, relative_to), wrap_longitude_offset(lons_360, relative_to)
-        )
 
 
 class TestProjectAboutCentre:

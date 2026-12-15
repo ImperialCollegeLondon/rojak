@@ -53,6 +53,7 @@ from rojak.core.constants import MAX_LONGITUDE
 from rojak.core.derivatives import LatLonUnits, VelocityDerivative
 from rojak.core.geometric import create_grid_data_frame
 from rojak.core.indexing import make_value_based_slice
+from rojak.core.longitude import wrap_longitude
 from rojak.turbulence import calculations as turb_calc
 from rojak.utilities.types import Limits
 
@@ -523,7 +524,7 @@ def shift_longitude[T: (xr.Dataset, xr.DataArray)](
     # This also sorts it so that the data is then ascending from domain_bound
     shifted_data: T = data.assign_coords(
         coords={
-            longitude_coord_name: ((data[longitude_coord_name] - domain_bound) % 360) + domain_bound,
+            longitude_coord_name: wrap_longitude(data[longitude_coord_name].to_numpy(), domain_bound),
         }
     )
     return shifted_data.sortby(longitude_coord_name, ascending=True) if sort_data else shifted_data

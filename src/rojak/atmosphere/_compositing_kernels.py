@@ -11,38 +11,9 @@ import pyproj
 import scipy.interpolate as si
 
 # Defined in core, which atmosphere may import but not the reverse, and re-exported here for existing callers
+from rojak.core.constants import LONGITUDE_PERIOD
 from rojak.core.indexing import is_periodic_longitude  # noqa: F401
-
-
-def wrap_longitude_offset(lons: np.ndarray, relative_to: float) -> np.ndarray:
-    """Longitude offsets relative to a reference longitude, wrapped to the range ``[-180, 180)``
-
-    Args:
-        lons (numpy.ndarray): Longitudes in degrees. Can be in either ``[-180, 180)`` or ``[0, 360)``.
-        relative_to (float): Reference longitude in degrees, e.g. the longitude of a centre. Can be in either
-            ``[-180, 180)`` or ``[0, 360)``.
-
-    Returns:
-        numpy.ndarray: ``lons - relative_to`` wrapped to ``[-180, 180)``, i.e. the signed angular difference in degrees
-        of each longitude from ``relative_to``. Positive values are east of ``relative_to``.
-
-    Examples
-    --------
-
-    >>> wrap_longitude_offset(np.array([-190.0, -180.0, 0.0, 170.0, 180.0, 350.0]), 0.0)
-    array([ 170., -180.,    0.,  170., -180.,  -10.])
-
-    Longitudes either side of the antimeridian are close to a reference longitude of 175 degrees
-
-    >>> wrap_longitude_offset(np.array([170.0, 179.5, -180.0, -175.0]), 175.0)
-    array([-5. ,  4.5,  5. , 10. ])
-
-    Longitudes either side of the 0/360 seam are close to a reference longitude of 2 degrees
-
-    >>> wrap_longitude_offset(np.array([355.0, 0.0, 5.0]), 2.0)
-    array([-7., -2.,  3.])
-    """
-    return (lons - relative_to + 180) % 360 - 180
+from rojak.core.longitude import wrap_longitude, wrap_longitude_offset
 
 
 def project_about_centre(
@@ -156,9 +127,8 @@ def bilinear_about_point(
     """
     trailing_shape: tuple[int, ...] = data_values.shape[2:]
     # Normalise longitudes into the same convention as the data, e.g. [-180, 180) vs [0, 360), i.e. into the 360
-    # degrees centred on the middle of the range of the data
-    middle_of_lons: float = lons.min() + 180.0
-    target_lons = middle_of_lons + wrap_longitude_offset(target_lons, middle_of_lons)
+    # degrees starting at the smallest longitude of the data
+    target_lons = wrap_longitude(target_lons, float(lons.min()))
 
     # Targets not visible in the projection are not finite
     is_finite = np.isfinite(target_lats) & np.isfinite(target_lons)
@@ -175,13 +145,15 @@ def bilinear_about_point(
             data_values = data_values[:, ::-1]
         # Targets either side of the seam sit at opposite ends of the range. Shift those after it by 360 degrees
         # if that makes the targets one contiguous range
-        across_seam = np.where(target_lons < lons[0] + 180.0, target_lons + 360.0, target_lons)
+        across_seam = np.where(
+            target_lons < lons[0] + LONGITUDE_PERIOD / 2, target_lons + LONGITUDE_PERIOD, target_lons
+        )
         if np.ptp(across_seam[is_finite]) < np.ptp(finite_lons):
             target_lons = across_seam
             finite_lons = across_seam[is_finite]
         # RegularGridInterpolator does not wrap, so continue the window past the seam
         lon_indices = _periodic_window_about(lons, float(finite_lons.min()), float(finite_lons.max()))
-        window_lons = lons[lon_indices % lons.size] + 360.0 * (lon_indices // lons.size)
+        window_lons = lons[lon_indices % lons.size] + LONGITUDE_PERIOD * (lon_indices // lons.size)
         window_values = data_values[lat_window][:, lon_indices % lons.size]
     else:
         lon_window = _window_about(lons, float(finite_lons.min()), float(finite_lons.max()))
@@ -233,10 +205,10 @@ def _periodic_window_about(ascending_lons: np.ndarray, low: float, high: float) 
     """
     n = ascending_lons.size
     first_lon = float(ascending_lons[0])
-    turns_low = int(np.floor((low - first_lon) / 360.0))
-    below_low = int(np.searchsorted(ascending_lons, low - 360.0 * turns_low, side="right")) - 1
-    turns_high = int(np.floor((high - first_lon) / 360.0))
-    above_high = int(np.searchsorted(ascending_lons, high - 360.0 * turns_high, side="left"))
+    turns_low = int(np.floor((low - first_lon) / LONGITUDE_PERIOD))
+    below_low = int(np.searchsorted(ascending_lons, low - LONGITUDE_PERIOD * turns_low, side="right")) - 1
+    turns_high = int(np.floor((high - first_lon) / LONGITUDE_PERIOD))
+    above_high = int(np.searchsorted(ascending_lons, high - LONGITUDE_PERIOD * turns_high, side="left"))
     return np.arange(turns_low * n + below_low - 1, turns_high * n + above_high + 2)
 
 
