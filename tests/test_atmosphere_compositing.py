@@ -39,18 +39,27 @@ def _extrema_dataset(
 ) -> xr.Dataset:
     """Hand-built output of ``identify_circular_extrema``: one centre pixel and a 3 x 3 region per extremum.
 
-    Regions of extrema that are close together overlap or touch, as the regions of ``identify_circular_extrema`` do.
+    ``extrema_filtered`` is ``k + 1`` in the region of the ``k``-th extremum of a step and ``0`` elsewhere, so each
+    extremum has its own filtered value, as the extrema filter gives extrema that are apart. Where regions overlap, the
+    later extremum's value wins, except at the centres, which keep their own. ``extrema_regions`` is the union of the
+    regions, as in ``identify_circular_extrema``.
     """
     shape = (times.size, lats.size, lons.size)
     is_centre = np.zeros(shape, dtype=bool)
-    is_region = np.zeros(shape, dtype=bool)
+    filtered = np.zeros(shape)
     for step, centres in centres_by_step.items():
-        for lat_idx, lon_idx in centres:
+        for k, (lat_idx, lon_idx) in enumerate(centres):
             is_centre[step, lat_idx, lon_idx] = True
-            is_region[step, lat_idx - 1 : lat_idx + 2, lon_idx - 1 : lon_idx + 2] = True
+            filtered[step, lat_idx - 1 : lat_idx + 2, lon_idx - 1 : lon_idx + 2] = k + 1
+        for k, (lat_idx, lon_idx) in enumerate(centres):
+            filtered[step, lat_idx, lon_idx] = k + 1
     dims = ("time", "latitude", "longitude")
     return xr.Dataset(
-        {"local_extrema": (dims, is_centre), "extrema_regions": (dims, is_region)},
+        {
+            "local_extrema": (dims, is_centre),
+            "extrema_regions": (dims, filtered > 0),
+            "extrema_filtered": (dims, filtered),
+        },
         coords={"time": times, "latitude": lats, "longitude": lons},
     )
 
@@ -76,19 +85,19 @@ def _brute_force_composites(
     """Reference that projects the field about each ``np.argwhere`` centre of the extrema in plain Python.
 
     The GRIDDATA reference uses the default ``lat_lon_buffer`` of 0.5 degrees, as the default call does. With
-    ``is_only_extrema_region``, the field is masked to the regions of every extremum in its time step.
+    ``is_only_extrema_region``, the field is masked to where ``extrema_filtered`` equals its value at the centre.
     """
     lats = target["latitude"].to_numpy()
     lons = target["longitude"].to_numpy()
     times = extrema["time"].to_numpy()
-    regions = extrema["extrema_regions"].transpose("time", "latitude", "longitude").to_numpy()
+    filtered = extrema["extrema_filtered"].transpose("time", "latitude", "longitude").to_numpy()
     km_coords = np.arange(-max_km_extent, max_km_extent + 1, grid_km_spacing)
     extrema_indices = _argwhere_extrema(extrema)
     composites = np.full((len(extrema_indices), km_coords.size, km_coords.size), np.nan)
     for i, (step, lat_idx, lon_idx) in enumerate(extrema_indices):
         field = target.sel(time=times[step]).to_numpy()
         if is_only_extrema_region:
-            field = np.where(regions[step], field, np.nan)
+            field = np.where(filtered[step] == filtered[step, lat_idx, lon_idx], field, np.nan)
         composites[i] = _project_about_centre(
             field,
             km_coords,
@@ -275,7 +284,7 @@ class TestCompositeAboutExtrema:
     ) -> None:
         expected = self._composite(target_data, extrema)
 
-        result = self._composite(target_data, extrema.drop_vars("extrema_regions"))
+        result = self._composite(target_data, extrema.drop_vars(["extrema_regions", "extrema_filtered"]))
 
         np.testing.assert_allclose(result.to_numpy(), expected.to_numpy(), rtol=1e-10, equal_nan=True)
 
@@ -419,12 +428,12 @@ class TestCompositeAboutExtremaValidation:
         with pytest.raises(ValueError, match=_message_about("local_extrema")):
             composite_about_extrema(target_data, extrema.drop_vars("local_extrema"), **self.kwargs)
 
-    def test_raises_if_regions_missing_when_only_extrema_region_is_requested(
+    def test_raises_if_filtered_missing_when_only_extrema_region_is_requested(
         self, target_data: xr.DataArray, extrema: xr.Dataset
     ) -> None:
-        with pytest.raises(ValueError, match=_message_about("extrema_regions")):
+        with pytest.raises(ValueError, match=_message_about("extrema_filtered")):
             composite_about_extrema(
-                target_data, extrema.drop_vars("extrema_regions"), is_only_extrema_region=True, **self.kwargs
+                target_data, extrema.drop_vars("extrema_filtered"), is_only_extrema_region=True, **self.kwargs
             )
 
     def test_raises_if_local_extrema_has_an_extra_dimension(
@@ -538,31 +547,31 @@ class TestCompositeAboutExtremaValidation:
         np.testing.assert_array_equal(result.compute().to_numpy(), expected.to_numpy())
 
     @pytest.mark.parametrize("is_lazy", [False, True])
-    def test_int8_extrema_regions_gives_the_same_composite_as_bool(
+    def test_region_mask_reads_extrema_filtered_not_extrema_regions(
         self, is_lazy: bool, target_data: xr.DataArray, extrema: xr.Dataset
     ) -> None:
-        as_int = extrema.assign(extrema_regions=extrema["extrema_regions"].astype(np.int8))
+        without_regions = extrema.drop_vars("extrema_regions")
         if is_lazy:
-            as_int = as_int.chunk({"time": 1})
+            without_regions = without_regions.chunk({"time": 1})
 
-        result = composite_about_extrema(target_data, as_int, is_only_extrema_region=True, **self.kwargs)
+        result = composite_about_extrema(target_data, without_regions, is_only_extrema_region=True, **self.kwargs)
         expected = composite_about_extrema(target_data, extrema, is_only_extrema_region=True, **self.kwargs)
 
         np.testing.assert_array_equal(result.compute().to_numpy(), expected.to_numpy())
 
-    def test_raises_if_regions_have_an_extra_dimension(self, target_data: xr.DataArray, extrema: xr.Dataset) -> None:
+    def test_raises_if_filtered_has_an_extra_dimension(self, target_data: xr.DataArray, extrema: xr.Dataset) -> None:
         extra = extrema.assign(
-            extrema_regions=extrema["extrema_regions"].expand_dims({"pressure_level": np.array([500.0, 850.0])})
+            extrema_filtered=extrema["extrema_filtered"].expand_dims({"pressure_level": np.array([500.0, 850.0])})
         )
 
-        with pytest.raises(ValueError, match=_message_about("extrema_regions")):
+        with pytest.raises(ValueError, match=_message_about("extrema_filtered")):
             composite_about_extrema(target_data, extra, is_only_extrema_region=True, **self.kwargs)
 
-    def test_ignores_odd_regions_if_only_extrema_region_is_not_requested(
+    def test_ignores_odd_filtered_if_only_extrema_region_is_not_requested(
         self, target_data: xr.DataArray, extrema: xr.Dataset
     ) -> None:
         extra = extrema.assign(
-            extrema_regions=extrema["extrema_regions"].expand_dims({"pressure_level": np.array([500.0, 850.0])})
+            extrema_filtered=extrema["extrema_filtered"].expand_dims({"pressure_level": np.array([500.0, 850.0])})
         )
 
         result = composite_about_extrema(target_data, extra, is_only_extrema_region=False, **self.kwargs)
@@ -1388,11 +1397,10 @@ class TestCompositeAboutExtremaStepCounts:
 
 
 class TestCompositeAboutExtremaRegionMask:
-    """Masking the field to the regions of the extrema of its time step, with GRIDDATA and BILINEAR.
+    """Masking the field to the region of each extremum, with GRIDDATA and BILINEAR.
 
-    ``extrema_regions`` marks the regions of every extremum in one map, so the field is masked to the union of the
-    regions of all extrema in that step. A neighbouring extremum's region stays visible in the composite about this
-    extremum.
+    The region of an extremum is where ``extrema_filtered`` equals its value at the centre, so the region of a
+    neighbouring extremum is masked in the composite about this extremum.
     """
 
     lats: np.ndarray = np.arange(30.0, 70.01, 0.5)
@@ -1433,10 +1441,26 @@ class TestCompositeAboutExtremaRegionMask:
         assert np.abs(new_lats[is_finite] - centre_lat).max() <= 0.5 + 1e-9
         assert (np.isfinite(unmasked) & ~is_finite).any()
 
+    def _project_masked(
+        self, field: np.ndarray, mask: np.ndarray, lat_idx: int, lon_idx: int, interpolation: CompositeInterpolation
+    ) -> np.ndarray:
+        """Independent reference: the field kept inside ``mask``, projected about one centre with the kernels."""
+        return _project_about_centre(
+            np.where(mask, field, np.nan),
+            np.arange(-self.max_km_extent, self.max_km_extent + 1, self.grid_km_spacing),
+            float(self.lats[lat_idx]),
+            float(self.lons[lon_idx]),
+            self.lats,
+            self.lons,
+            interpolation=interpolation,
+            is_lon_periodic=False,
+            lat_lon_buffer=0.5,
+        )
+
     @pytest.mark.parametrize("interpolation", list(CompositeInterpolation))
-    def test_neighbouring_extrema_region_stays_visible(self, interpolation: CompositeInterpolation) -> None:
-        """Two extrema of one time step, about 10 grid cells apart: the composite about the first extremum shows the
-        region of the second one, which a mask of the first extremum's own region would hide.
+    def test_neighbouring_extremas_region_is_masked(self, interpolation: CompositeInterpolation) -> None:
+        """Two extrema of one time step, about 10 grid cells apart: the composite about each one shows only its own
+        region, although the other region is within its km grid.
         """
         target = _step_target(self.lats, self.lons)
         extrema = _extrema_dataset(self.lats, self.lons, _STEP_TIMES, {0: ((40, 60), (40, 70))})
@@ -1444,62 +1468,62 @@ class TestCompositeAboutExtremaRegionMask:
 
         result = composite_about_extrema(target, extrema, is_only_extrema_region=True, **kwargs).to_numpy()
 
-        # Independent expectation: the field kept inside both 3 x 3 regions, written out by hand
-        km_coords = np.arange(-self.max_km_extent, self.max_km_extent + 1, self.grid_km_spacing)
-        in_union = np.zeros((self.lats.size, self.lons.size), dtype=bool)
-        in_union[39:42, 59:62] = True
-        in_union[39:42, 69:72] = True
-        in_own_region = np.zeros_like(in_union)
-        in_own_region[39:42, 59:62] = True
-        lat_lon = {"lats": self.lats, "lons": self.lons}
-        first_extremum_lon = float(self.lons[60])
+        # Independent expectation: the 3 x 3 regions, written out by hand
+        first_region = np.zeros((self.lats.size, self.lons.size), dtype=bool)
+        first_region[39:42, 59:62] = True
+        second_region = np.zeros_like(first_region)
+        second_region[39:42, 69:72] = True
         field = target.to_numpy()[0]
-
-        def project(mask: np.ndarray) -> np.ndarray:
-            return _project_about_centre(
-                np.where(mask, field, np.nan),
-                km_coords,
-                float(self.lats[40]),
-                first_extremum_lon,
-                **lat_lon,
-                interpolation=interpolation,
-                is_lon_periodic=False,
-                lat_lon_buffer=0.5,
-            )
-
-        np.testing.assert_allclose(result[0], project(in_union), rtol=1e-10, equal_nan=True)
-        # The second extremum's region does show up: finite where a mask of the first extremum's own region is NaN
-        assert (np.isfinite(result[0]) & np.isnan(project(in_own_region))).any()
+        for extremum, (lon_idx, own_region) in enumerate(((60, first_region), (70, second_region))):
+            expected = self._project_masked(field, own_region, 40, lon_idx, interpolation)
+            np.testing.assert_allclose(result[extremum], expected, rtol=1e-10, equal_nan=True)
+        # Not vacuous: masking to both regions would show the other region in the composite about the first extremum
+        both = self._project_masked(field, first_region | second_region, 40, 60, interpolation)
+        assert (np.isfinite(both) & np.isnan(result[0])).any()
 
     @pytest.mark.parametrize("interpolation", list(CompositeInterpolation))
-    def test_overlapping_regions_are_masked_to_their_union(self, interpolation: CompositeInterpolation) -> None:
-        """Two extrema one cell apart: their 3 x 3 regions overlap, so the union is 3 rows by 4 columns."""
+    def test_overlapping_regions_are_split_by_their_filtered_values(
+        self, interpolation: CompositeInterpolation
+    ) -> None:
+        """Two extrema one cell apart: where their 3 x 3 regions overlap, the second one's filtered value wins, except
+        at the first one's centre. Each extremum is composited over the pixels with its own filtered value.
+        """
         target = _step_target(self.lats, self.lons)
         extrema = _extrema_dataset(self.lats, self.lons, _STEP_TIMES, {0: ((40, 60), (40, 61))})
         kwargs: dict[str, Any] = {"interpolation": interpolation, **self.kwargs}
 
         result = composite_about_extrema(target, extrema, is_only_extrema_region=True, **kwargs).to_numpy()
 
-        km_coords = np.arange(-self.max_km_extent, self.max_km_extent + 1, self.grid_km_spacing)
-        in_union = np.zeros((self.lats.size, self.lons.size), dtype=bool)
-        in_union[39:42, 59:63] = True
-        field = np.where(in_union, target.to_numpy()[0], np.nan)
-        for i, lon_idx in enumerate((60, 61)):
-            expected = _project_about_centre(
-                field,
-                km_coords,
-                float(self.lats[40]),
-                float(self.lons[lon_idx]),
-                self.lats,
-                self.lons,
-                interpolation=interpolation,
-                is_lon_periodic=False,
-                lat_lon_buffer=0.5,
-            )
-            np.testing.assert_allclose(result[i], expected, rtol=1e-10, equal_nan=True)
+        first_region = np.zeros((self.lats.size, self.lons.size), dtype=bool)
+        first_region[39:42, 59] = True
+        first_region[40, 60] = True
+        second_region = np.zeros_like(first_region)
+        second_region[39:42, 60:63] = True
+        second_region[40, 60] = False
+        field = target.to_numpy()[0]
+        for extremum, (lon_idx, own_region) in enumerate(((60, first_region), (61, second_region))):
+            expected = self._project_masked(field, own_region, 40, lon_idx, interpolation)
+            np.testing.assert_allclose(result[extremum], expected, rtol=1e-10, equal_nan=True)
 
-    def test_other_time_steps_regions_do_not_leak_into_a_step(self) -> None:
-        """An extremum at a place that has a region in another time step only sees the regions of its own step."""
+    def test_extrema_with_equal_filtered_values_share_their_regions(self) -> None:
+        """The extrema filter cannot tell extrema with one value apart, so each is composited over both regions."""
+        target = _step_target(self.lats, self.lons)
+        extrema = _extrema_dataset(self.lats, self.lons, _STEP_TIMES, {0: ((40, 60), (40, 70))})
+        extrema["extrema_filtered"][0, 39:42, 69:72] = 1.0  # The value of the first extremum's region
+        kwargs: dict[str, Any] = {"interpolation": CompositeInterpolation.BILINEAR, **self.kwargs}
+
+        result = composite_about_extrema(target, extrema, is_only_extrema_region=True, **kwargs).to_numpy()
+
+        both = np.zeros((self.lats.size, self.lons.size), dtype=bool)
+        both[39:42, 59:62] = True
+        both[39:42, 69:72] = True
+        field = target.to_numpy()[0]
+        for extremum, lon_idx in enumerate((60, 70)):
+            expected = self._project_masked(field, both, 40, lon_idx, CompositeInterpolation.BILINEAR)
+            np.testing.assert_allclose(result[extremum], expected, rtol=1e-10, equal_nan=True)
+
+    def test_other_extrema_do_not_change_the_composite_of_an_extremum(self) -> None:
+        """An extremum's composite only depends on its own region, whatever other extrema its step has."""
         target = _step_target(self.lats, self.lons)
         # Same place in steps 0 and 1, plus a second extremum in step 1 only
         extrema = _extrema_dataset(self.lats, self.lons, _STEP_TIMES, {0: ((40, 60),), 1: ((40, 60), (40, 70))})
@@ -1507,11 +1531,12 @@ class TestCompositeAboutExtremaRegionMask:
         result = composite_about_extrema(target, extrema, is_only_extrema_region=True, **self.kwargs).to_numpy()
 
         alone = composite_about_extrema(
-            target, extrema.isel(time=[0]), is_only_extrema_region=True, **self.kwargs
+            target,
+            _extrema_dataset(self.lats, self.lons, _STEP_TIMES, {0: ((40, 60),), 1: ((40, 60),)}),
+            is_only_extrema_region=True,
+            **self.kwargs,
         ).to_numpy()
-        np.testing.assert_allclose(result[0], alone[0], rtol=1e-10, equal_nan=True)
-        # In step 1 the second extremum's region is visible, so the composite has more finite pixels than step 0's
-        assert np.isfinite(result[1]).sum() > np.isfinite(result[0]).sum()
+        np.testing.assert_allclose(result[:2], alone, rtol=1e-10, equal_nan=True)
 
 
 class TestCompositeAboutExtremaBilinearWindow:
@@ -1722,7 +1747,7 @@ class TestCompositeBlockAboutExtrema:
         self,
         field: np.ndarray,
         centres: np.ndarray,
-        region: np.ndarray | None = None,
+        filtered: np.ndarray | None = None,
         *,
         interpolation: CompositeInterpolation = CompositeInterpolation.BILINEAR,
         out_dtype: type = np.float64,
@@ -1732,7 +1757,7 @@ class TestCompositeBlockAboutExtrema:
             centres,
             self.lats,
             self.lons,
-            region,
+            filtered,
             max_km_extent=self.max_km_extent,
             grid_km_spacing=self.grid_km_spacing,
             interpolation=interpolation,
@@ -1784,28 +1809,46 @@ class TestCompositeBlockAboutExtrema:
                 result[extremum], self._project(field[step], row, column, interpolation), rtol=1e-10, equal_nan=True
             )
 
-    def test_region_masks_the_field_to_the_union_of_the_regions_of_a_step(self) -> None:
+    def test_filtered_masks_the_field_to_the_region_of_each_extremum(self) -> None:
         field = self._field(2)
         extrema_indices = [(0, 10, 20), (0, 10, 30), (1, 15, 15)]
-        region = np.zeros(field.shape, dtype=bool)
-        for step, row, column in extrema_indices:
-            region[step, row - 1 : row + 2, column - 1 : column + 2] = True
+        filtered = np.zeros(field.shape)
+        own_regions = []
+        for k, (step, row, column) in enumerate(extrema_indices):
+            filtered[step, row - 1 : row + 2, column - 1 : column + 2] = k + 1
+            own_region = np.zeros(field.shape[1:], dtype=bool)
+            own_region[row - 1 : row + 2, column - 1 : column + 2] = True
+            own_regions.append(own_region)
         original = field.copy()
 
-        result = self._composite(field, self._mask(2, extrema_indices), region)
+        result = self._composite(field, self._mask(2, extrema_indices), filtered)
 
         for extremum, (step, row, column) in enumerate(extrema_indices):
-            masked = np.where(region[step], field[step], np.nan)
+            masked = np.where(own_regions[extremum], field[step], np.nan)
             np.testing.assert_allclose(
                 result[extremum],
                 self._project(masked, row, column, CompositeInterpolation.BILINEAR),
                 rtol=1e-10,
                 equal_nan=True,
             )
-        # The second extremum's region is visible in the composite about the first one
-        unmasked = self._composite(field, self._mask(2, extrema_indices))
-        assert np.isnan(result).sum() > np.isnan(unmasked).sum()
         np.testing.assert_array_equal(field, original)
+
+    def test_filtered_masks_every_trailing_slice_alike(self) -> None:
+        field = self._field(1, 2)
+        filtered = np.zeros(field.shape[:3])
+        filtered[0, 9:12, 19:22] = 1.0
+
+        result = self._composite(field, self._mask(1, [(0, 10, 20)]), filtered)
+
+        own_region = filtered[0] == 1.0
+        for level in range(2):
+            masked = np.where(own_region, field[0, :, :, level], np.nan)
+            np.testing.assert_allclose(
+                result[0, :, :, level],
+                self._project(masked, 10, 20, CompositeInterpolation.BILINEAR),
+                rtol=1e-10,
+                equal_nan=True,
+            )
 
     @interpolations
     def test_trailing_dimensions_share_the_centre(self, interpolation: CompositeInterpolation) -> None:
@@ -1869,7 +1912,7 @@ class TestCompositeAboutExtremaLazy:
         if "extrema" in lazy:
             extrema = extrema.assign(local_extrema=extrema["local_extrema"].chunk({"time": 1}))
         if "region" in lazy:
-            extrema = extrema.assign(extrema_regions=extrema["extrema_regions"].chunk({"time": 1}))
+            extrema = extrema.assign(extrema_filtered=extrema["extrema_filtered"].chunk({"time": 1}))
         return target, extrema
 
     @pytest.mark.parametrize(
@@ -1954,8 +1997,8 @@ class TestCompositeAboutExtremaChunks:
         assert sum(chunks) == len(_argwhere_extrema(extrema))
         assert max(chunk.nbytes for chunk in result.data.blocks) <= self.chunk_bytes
 
-    def test_mask_and_region_chunked_differently_from_the_target(self) -> None:
-        """Each task gets the mask and region blocks of its own steps, whatever their stored chunks are."""
+    def test_mask_and_filtered_chunked_differently_from_the_target(self) -> None:
+        """Each task gets the mask and filtered blocks of its own steps, whatever their stored chunks are."""
         target = _step_target(self.lats, self.lons)
         extrema = _step_extrema(self.lats, self.lons, "several_per_step", TestCompositeAboutExtremaStepCounts.centres)
         kwargs: dict[str, Any] = {

@@ -115,7 +115,7 @@ def _composite_block_about_extrema(
     mask: np.ndarray,
     lats: np.ndarray,
     lons: np.ndarray,
-    region: np.ndarray | None = None,
+    filtered: np.ndarray | None = None,
     *,
     max_km_extent: float,
     grid_km_spacing: float,
@@ -134,8 +134,9 @@ def _composite_block_about_extrema(
         mask: Bool, shape ``(step, lat, lon)``, ``True`` at the centre of each extremum.
         lats: Latitude of each row of ``field``.
         lons: Longitude of each column of ``field``.
-        region: Optional, shape ``(step, lat, lon)``. The field is ``NaN`` where it is ``False``, so it is shared by
-            every extremum of the step.
+        filtered: Optional, shape ``(step, lat, lon)``, the ``extrema_filtered`` output of
+            :func:`~rojak.atmosphere.regions.identify_circular_extrema`. If given, each extremum is composited over
+            its own region only: the field is ``NaN`` where ``filtered`` differs from its value at the centre.
         max_km_extent: Half-width of the km grid, see :func:`_km_grid`.
         grid_km_spacing: Spacing of the km grid, see :func:`_km_grid`.
         interpolation: Interpolation used to map the field onto the km grid.
@@ -152,14 +153,18 @@ def _composite_block_about_extrema(
     extrema_indices: np.ndarray = np.argwhere(mask)
     km_coords = _km_grid(max_km_extent, grid_km_spacing)
     trailing_shape: tuple[int, ...] = field.shape[3:]
-    if region is not None:
-        # Masked once for the block, not once per extremum
-        field = np.where(region.reshape(*region.shape, *(1,) * len(trailing_shape)), field, np.nan)
 
     composited = np.empty((len(extrema_indices), km_coords.size, km_coords.size, *trailing_shape), dtype=out_dtype)
     for extremum, (step, row, column) in enumerate(extrema_indices):
+        step_field: np.ndarray = field[step]
+        if filtered is not None:
+            # The region of an extremum is where the extrema filter has its value, as other extrema have other values
+            own_region: np.ndarray = filtered[step] == filtered[step, row, column]
+            step_field = np.where(
+                own_region.reshape(*own_region.shape, *(1,) * len(trailing_shape)), step_field, np.nan
+            )
         composited[extremum] = _project_about_centre(
-            field[step],
+            step_field,
             km_coords,
             float(lats[row]),
             float(lons[column]),
@@ -244,7 +249,7 @@ def composite_about_extrema(
     The result is always a lazy dask array. One task composites each time chunk of ``target_data``, so each time step
     with extrema is read once and time steps without extrema are not read. The latitude, longitude, vertical and
     variable dimensions of ``target_data`` are rechunked to a single chunk each, and its time chunks are kept. Numpy
-    inputs (``target_data``, ``extrema["local_extrema"]`` and, when used, ``extrema["extrema_regions"]``) are copied
+    inputs (``target_data``, ``extrema["local_extrema"]`` and, when used, ``extrema["extrema_filtered"]``) are copied
     into the graph once, so pass dask arrays for large records.
 
     The output is rechunked along ``num_extrema_dim`` with ``chunks="auto"``, so its chunks are regular whatever the
@@ -264,9 +269,9 @@ def composite_about_extrema(
             the same dimensions.
         extrema (xr.Dataset): Extrema, as returned by :func:`~rojak.atmosphere.regions.identify_circular_extrema`.
             Must contain the variable ``local_extrema`` with exactly the dimensions ``time_dim_name``,
-            ``lat_dim_name`` and ``lon_dim_name``, nonzero (e.g. ``True``) at the centre of each extremum. Must also
-            contain the variable ``extrema_regions``, nonzero inside the regions, if ``is_only_extrema_region`` is
-            ``True``. Both may be bool or any numeric dtype. Its latitude and longitude
+            ``lat_dim_name`` and ``lon_dim_name``, nonzero (e.g. ``True``) at the centre of each extremum. It may be
+            bool or any numeric dtype. If ``is_only_extrema_region`` is ``True``, must also contain the variable
+            ``extrema_filtered``, the output of the extrema filter, with the same dimensions. Its latitude and longitude
             coordinates must be the same as those of ``target_data``, and each of its time steps must be in
             ``target_data``.
         time_dim_name (str): Name of the time dimension in ``target_data`` and ``extrema``.
@@ -282,10 +287,11 @@ def composite_about_extrema(
         max_km_extent (float): Half-width of the output Cartesian grid in kilometres. The grid spans
             ``[-max_km_extent, +max_km_extent]`` in both x and y. Defaults to ``2000``.
         grid_km_spacing (float): Spacing between output grid points in kilometres. Defaults to ``25``.
-        is_only_extrema_region (bool): If ``True``, pixels in ``target_data`` that fall outside the regions of every
-            extremum in the same time step (i.e. where ``extrema["extrema_regions"]`` is zero) are masked to
-            ``NaN`` before compositing. The regions of other extrema in that time step therefore stay visible.
-            Defaults to ``False``.
+        is_only_extrema_region (bool): If ``True``, each extremum is composited over its own region only: pixels in
+            ``target_data`` where ``extrema["extrema_filtered"]`` differs from its value at the extremum's centre are
+            masked to ``NaN`` before compositing. The regions of other extrema, even in the same time step, are
+            therefore masked too. Extrema whose filtered values are equal share one region, as the extrema filter
+            cannot tell them apart. Defaults to ``False``.
         interpolation (CompositeInterpolation): Interpolation used to map the data onto the km grid. See
             :class:`CompositeInterpolation`. Defaults to :attr:`CompositeInterpolation.GRIDDATA`.
 
@@ -308,13 +314,13 @@ def composite_about_extrema(
         variables are stacked along while compositing is not in the output.
 
     Raises:
-        ValueError: If ``extrema`` has no ``local_extrema`` variable, or no ``extrema_regions`` variable when
+        ValueError: If ``extrema`` has no ``local_extrema`` variable, or no ``extrema_filtered`` variable when
             ``is_only_extrema_region`` is ``True``.
         ValueError: If ``target_data`` lacks the time, latitude or longitude dimension, or ``vert_dim_name`` when it
             is given.
-        ValueError: If ``extrema["local_extrema"]``, or ``extrema["extrema_regions"]`` when ``is_only_extrema_region``
-            is ``True``, does not have exactly the time, latitude and longitude dimensions, e.g. if it has extrema per
-            vertical level.
+        ValueError: If ``extrema["local_extrema"]``, or ``extrema["extrema_filtered"]`` when
+            ``is_only_extrema_region`` is ``True``, does not have exactly the time, latitude and longitude
+            dimensions, e.g. if it has extrema per vertical level.
         ValueError: If ``extrema`` has no time coordinate, or one of its time steps is not in ``target_data``.
         ValueError: If the time coordinate of ``target_data`` has duplicate values.
         ValueError: If the latitude or longitude coordinate of ``extrema`` differs from that of ``target_data``.
@@ -343,8 +349,8 @@ def composite_about_extrema(
     counts = counts[has_extrema]
     step_times: np.ndarray = extrema[time_dim_name].to_numpy()[has_extrema]
 
-    region: xr.DataArray | None = (
-        extrema["extrema_regions"].astype(bool).isel({time_dim_name: has_extrema}).transpose(*step_dims)
+    filtered: xr.DataArray | None = (
+        extrema["extrema_filtered"].isel({time_dim_name: has_extrema}).transpose(*step_dims)
         if is_only_extrema_region
         else None
     )
@@ -382,7 +388,7 @@ def composite_about_extrema(
         centre_mask.isel({time_dim_name: has_extrema}).data,
         lats,
         lons,
-        None if region is None else region.data,
+        None if filtered is None else filtered.data,
         counts=counts,
         n_km=km_coords.size,
         out_dtype=output_dtype,
@@ -423,10 +429,10 @@ def _check_extrema_inputs(
         raise ValueError(
             "Expected extrema to have the variable 'local_extrema', as returned by identify_circular_extrema"
         )
-    if is_only_extrema_region and "extrema_regions" not in extrema.data_vars:
+    if is_only_extrema_region and "extrema_filtered" not in extrema.data_vars:
         raise ValueError(
-            "Expected extrema to have the variable 'extrema_regions' when is_only_extrema_region is True, as returned "
-            "by identify_circular_extrema"
+            "Expected extrema to have the variable 'extrema_filtered' when is_only_extrema_region is True, as "
+            "returned by identify_circular_extrema"
         )
 
     expected_dims = {time_dim_name, lat_dim_name, lon_dim_name}
@@ -435,7 +441,7 @@ def _check_extrema_inputs(
     if vert_dim_name is not None and vert_dim_name not in target_data.dims:
         raise ValueError(f"Expected '{vert_dim_name}' to be a dimension of target_data")
 
-    for name in ("local_extrema", "extrema_regions") if is_only_extrema_region else ("local_extrema",):
+    for name in ("local_extrema", "extrema_filtered") if is_only_extrema_region else ("local_extrema",):
         mask_dims = {str(dim) for dim in extrema[name].dims}
         if mask_dims != expected_dims:
             raise ValueError(
@@ -491,7 +497,7 @@ def _composite_per_time_chunk(
     mask: np.ndarray | da.Array,
     lats: np.ndarray,
     lons: np.ndarray,
-    region: np.ndarray | da.Array | None,
+    filtered: np.ndarray | da.Array | None,
     *,
     counts: np.ndarray,
     n_km: int,
@@ -499,7 +505,7 @@ def _composite_per_time_chunk(
 ) -> da.Array:
     """Apply ``composite_block`` to each time chunk of ``field``, with one task per time chunk.
 
-    Numpy inputs are wrapped as dask arrays here, so they are copied into the graph once. The mask and region are
+    Numpy inputs are wrapped as dask arrays here, so they are copied into the graph once. The mask and ``filtered`` are
     rechunked to the time chunks of ``field``, and each task finds the extrema of its own block of the mask.
 
     Args:
@@ -508,7 +514,7 @@ def _composite_per_time_chunk(
         mask: Bool, shape ``(step, lat, lon)``, ``True`` at the centre of each extremum.
         lats: Latitude of each row of ``field``.
         lons: Longitude of each column of ``field``.
-        region: Optional, shape ``(step, lat, lon)``, see :func:`_composite_block_about_extrema`.
+        filtered: Optional, shape ``(step, lat, lon)``, see :func:`_composite_block_about_extrema`.
         counts: Number of extrema in each step.
         n_km: Size of the km grid.
         out_dtype: Dtype of the output.
@@ -527,11 +533,11 @@ def _composite_per_time_chunk(
     extrema_per_chunk: np.ndarray = np.add.reduceat(counts, chunk_starts)
     assert (extrema_per_chunk > 0).all()
 
-    def as_time_chunked_mask(step_mask: np.ndarray | da.Array) -> da.Array:
+    def as_time_chunked(per_step: np.ndarray | da.Array) -> da.Array:
         chunks = (step_chunks, -1, -1)
-        return da.asarray(step_mask, chunks=chunks).rechunk(chunks)
+        return da.asarray(per_step, chunks=chunks).rechunk(chunks)
 
-    region_args = () if region is None else (as_time_chunked_mask(region), "tab")
+    filtered_args = () if filtered is None else (as_time_chunked(filtered), "tab")
 
     # Indices of the trailing dims, after those used above
     trailing = "".join(chr(ord("c") + axis) for axis in range(field_data.ndim - 3))
@@ -540,14 +546,14 @@ def _composite_per_time_chunk(
         f"tyx{trailing}",
         field_data,
         f"tab{trailing}",
-        as_time_chunked_mask(mask),
+        as_time_chunked(mask),
         "tab",
         # Dask arrays, so the graph stores each coordinate once instead of once per task
         _coordinate_as_dask(lats),
         "a",
         _coordinate_as_dask(lons),
         "b",
-        *region_args,
+        *filtered_args,
         new_axes={"y": n_km, "x": n_km},
         concatenate=True,
         adjust_chunks={"t": tuple(extrema_per_chunk.tolist())},
