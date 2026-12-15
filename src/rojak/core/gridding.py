@@ -26,7 +26,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import accumulate, pairwise
 from math import prod
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 
 import dask.array as da
 import numpy as np
@@ -57,7 +57,8 @@ _LAT_DIM = "lat"
 _LON_DIM = "lon"
 
 _FLAT_INDEX = "flat_index"
-_N_OBS = "n_obs"
+# Name of the observation count in the output, read by the modules that use the counts
+N_OBS: Final[str] = "n_obs"
 _N_UNLOCATED = "n_unlocated"
 # Flat index of rows that are missing a coordinate, are outside the time tolerance or lie off the grid
 _UNLOCATED = -1
@@ -173,7 +174,7 @@ def _locate_partition(
     flat_index[rows[is_on_grid]] = np.ravel_multi_index(
         tuple(index[is_on_grid] for index in indices), locator.canonical_shape
     )
-    columns: dict[str, NDArray] = {_FLAT_INDEX: flat_index, _N_OBS: np.ones(n_rows, dtype=np.int64)}
+    columns: dict[str, NDArray] = {_FLAT_INDEX: flat_index, N_OBS: np.ones(n_rows, dtype=np.int64)}
     for column, threshold, name in locator.events:
         # NaN is never greater than the threshold, so a missing value is not an event
         values = partition[column].to_numpy(dtype=float, na_value=np.nan)
@@ -200,7 +201,7 @@ def _checked_and_sorted(
 
 
 def _count_unlocated(totals: pd.DataFrame) -> "NDArray[np.int64]":
-    return np.asarray(int(totals[_N_OBS].get(_UNLOCATED, 0)), dtype=np.int64)
+    return np.asarray(int(totals[N_OBS].get(_UNLOCATED, 0)), dtype=np.int64)
 
 
 def _scatter_block(
@@ -362,7 +363,7 @@ def grid_observations(
         level_column=level_column,
         events=tuple((event.column, event.threshold, _event_variable_name(event)) for event in events),
     )
-    variables = [_N_OBS, *(name for _, _, name in locator.events)]
+    variables = [N_OBS, *(name for _, _, name in locator.events)]
 
     trimmed = trim_observations(
         observations=observations[columns],
@@ -406,7 +407,7 @@ def grid_observations(
                 to_template_order=to_template_order,
                 template_chunks=template.chunks,
             ),
-            {} if variable == _N_OBS else {"column": thresholds[variable][0], "threshold": thresholds[variable][1]},
+            {} if variable == N_OBS else {"column": thresholds[variable][0], "threshold": thresholds[variable][1]},
         )
         for variable in variables
     }

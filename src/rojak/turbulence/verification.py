@@ -27,7 +27,7 @@ import xarray as xr
 from dask.base import is_dask_collection
 from scipy import integrate
 
-from rojak.core.gridding import grid_observations
+from rojak.core.gridding import N_OBS, grid_observations
 from rojak.core.indexing import (
     map_index_to_coordinate_value,
     map_order,
@@ -282,7 +282,7 @@ class AmdarDataHarmoniser:
             Lazy boolean array on the grid prototype, named ``number_of_observations``
         """
         counts = self._gridded_counts([])
-        return self._on_grid_prototype((counts["n_obs"] > 0).data, "number_of_observations")
+        return self._on_grid_prototype((counts[N_OBS] > 0).data, "number_of_observations")
 
     def grid_has_positive_turbulence_observation(
         self, positive_obs_condition: "list[DiagnosticValidationCondition]"
