@@ -724,6 +724,9 @@ def identify_circular_extrema(
           where ``True`` marks an extremum.
         - **extrema_regions** (:class:`xarray.DataArray`): A boolean DataArray indicating grid points belonging to
           qualifying extrema regions after threshold filtering.
+        - **extrema_filtered** (:class:`xarray.DataArray`): ``target_data`` after the extrema filter of
+          :func:`apply_extrema_filter`. The region of one extremum is where it equals its value at that extremum's
+          centre, so the regions of the extrema in one time step can be told apart.
 
     Raises:
         ValueError: If ``target_data`` is not 3D.
@@ -776,6 +779,7 @@ def identify_circular_extrema(
         data_vars={
             "local_extrema": extrema_locations,
             "extrema_regions": extrema_regions,
+            "extrema_filtered": filter_applied,
         },
         coords=target_data.coords,
     )

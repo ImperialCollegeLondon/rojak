@@ -656,14 +656,13 @@ class TestIdentifyCircularExtrema:
         ).compute()
         assert isinstance(result, xr.Dataset)
 
-        assert "local_extrema" in result
-        assert "extrema_regions" in result
+        assert set(result.data_vars) == {"local_extrema", "extrema_regions", "extrema_filtered"}
 
         assert result["local_extrema"].dtype == bool
         assert result["extrema_regions"].dtype == bool
+        assert result["extrema_filtered"].dtype == dummy_data.dtype
 
         for data_var_value in result.data_vars.values():
-            assert data_var_value.dtype == bool
             assert set(data_var_value.dims) == set(dummy_data.dims)
             assert set(data_var_value.coords.keys()) == set(dummy_data.coords.keys())
 
@@ -789,6 +788,32 @@ class TestIdentifyCircularExtrema:
         )
         assert isinstance(result, xr.Dataset)
         assert set(result.coords.keys()).issuperset({"lat", "lon"})
+
+    @pytest.mark.parametrize("extrema_kind", [ExtremaKind.MINIMA, ExtremaKind.MAXIMA])
+    def test_extrema_filtered_is_the_extrema_filter_output(self, extrema_kind: ExtremaKind) -> None:
+        dummy_data = self.get_array_with_extrema(extrema_kind)
+
+        result = identify_circular_extrema(dummy_data, extrema_kind, footprint_radius=self.SMALL_FOOTPRINT_RADIUS)
+        expected = apply_extrema_filter(
+            dummy_data, extrema_kind, footprint=circular_footprint(self.SMALL_FOOTPRINT_RADIUS), axes=(0, 1)
+        )
+
+        xr.testing.assert_equal(result["extrema_filtered"].compute(), expected.compute())
+
+    def test_regions_of_each_extremum_partition_extrema_regions_on_mslp_data(
+        self, load_mslp_data: xr.DataArray
+    ) -> None:
+        result = identify_circular_extrema(load_mslp_data, ExtremaKind.MINIMA).compute()
+        local_extrema = result["local_extrema"].to_numpy()
+        extrema_filtered = result["extrema_filtered"].to_numpy()
+
+        union = np.zeros_like(local_extrema)
+        for step, row, column in np.argwhere(local_extrema):
+            own_region = extrema_filtered[step] == extrema_filtered[step, row, column]
+            assert own_region[row, column]
+            union[step] |= own_region
+
+        np.testing.assert_array_equal(union, result["extrema_regions"].to_numpy())
 
 
 class TestStackExtrema:
