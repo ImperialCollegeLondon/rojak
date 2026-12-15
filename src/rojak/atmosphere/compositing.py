@@ -974,7 +974,7 @@ class CompositeAboutPoints:
         vert_column: str | None = None,
         carry_columns: Sequence[str] = (),
         time_tolerance: np.timedelta64 | None = None,
-        max_km_extent: float = 1000,
+        max_km_extent: float = 2000,
         grid_km_spacing: float = 25,
         interpolation: CompositeInterpolation = CompositeInterpolation.BILINEAR,
         max_centres_per_task: int = 500,
