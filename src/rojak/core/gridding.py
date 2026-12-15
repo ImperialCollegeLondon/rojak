@@ -52,18 +52,12 @@ if TYPE_CHECKING:
     from dask.delayed import Delayed
     from numpy.typing import NDArray
 
-_TIME_DIM = "time"
-_LAT_DIM = "lat"
-_LON_DIM = "lon"
-
 _FLAT_INDEX = "flat_index"
 # Name of the observation count in the output, read by the modules that use the counts
 N_OBS: Final[str] = "n_obs"
 _N_UNLOCATED = "n_unlocated"
 # Flat index of rows that are missing a coordinate, are outside the time tolerance or lie off the grid
 _UNLOCATED = -1
-# Two points are needed along level, latitude and longitude to know where the grid ends
-_MIN_POINTS_ALONG_AXIS = 2
 
 
 @runtime_checkable
@@ -94,7 +88,7 @@ class _Locator:
     """Worker-side parameters for locating the rows of a partition. Holds no coordinates and no collections."""
 
     time_tolerance_ns: int
-    canonical_shape: tuple[int, ...]
+    grid_shape: tuple[int, ...]
     is_longitude_periodic: bool
     time_column: str
     lat_column: str
@@ -172,7 +166,7 @@ def _locate_partition(
 
     flat_index = np.full(n_rows, _UNLOCATED, dtype=np.int64)
     flat_index[rows[is_on_grid]] = np.ravel_multi_index(
-        tuple(index[is_on_grid] for index in indices), locator.canonical_shape
+        tuple(index[is_on_grid] for index in indices), locator.grid_shape
     )
     columns: dict[str, NDArray] = {_FLAT_INDEX: flat_index, N_OBS: np.ones(n_rows, dtype=np.int64)}
     for column, threshold, name in locator.events:
@@ -210,38 +204,23 @@ def _scatter_block(
     """Dense block of one variable's counts for the cells from ``flat_start``, from totals sorted by flat index."""
     flat_indices = totals.index.to_numpy()
     n_cells = prod(block_shape)
-    # Time is the leading canonical axis, so the block's cells are one contiguous range of flat indices
+    # Time is the leading grid axis, so the block's cells are one contiguous range of flat indices
     first, last = np.searchsorted(flat_indices, [flat_start, flat_start + n_cells])
     block = np.zeros(n_cells, dtype=np.int32)
     block[flat_indices[first:last] - flat_start] = totals[variable].to_numpy()[first:last]
     return block.reshape(block_shape)
 
 
-def _canonical_dims(template: xr.DataArray, level_column: str | None) -> tuple[str, ...]:
-    """Template dims in (time, [level], lat, lon) order, validating the template against the arguments."""
-    dims = [str(dim) for dim in template.dims]
-    required = (_TIME_DIM, _LAT_DIM, _LON_DIM)
-    missing = [dim for dim in required if dim not in dims]
-    if missing:
-        raise ValueError(f"The template must have dimensions {missing}; its dimensions are {dims}")
-    level_dims = [dim for dim in dims if dim not in required]
-    if len(level_dims) > 1:
-        raise ValueError(f"The template can have at most one level dimension besides {required}, not {level_dims}")
-    if level_dims and level_column is None:
-        raise ValueError(f"The template has a level dimension {level_dims[0]!r}, so level_column must be given")
-    if not level_dims and level_column is not None:
-        raise ValueError("The template has no level dimension, so level_column must be None")
-
-    canonical = (_TIME_DIM, *level_dims, _LAT_DIM, _LON_DIM)
-    without_coordinate = [dim for dim in canonical if dim not in template.coords]
-    if without_coordinate:
-        raise ValueError(f"The template must have coordinates for dimensions {without_coordinate}")
-    if not np.issubdtype(template[_TIME_DIM].dtype, np.datetime64):
-        raise ValueError(f"The template's time coordinate must be datetime64, not {template[_TIME_DIM].dtype}")
-    too_short = [dim for dim in canonical[1:] if template.sizes[dim] < _MIN_POINTS_ALONG_AXIS]
-    if too_short:
-        raise ValueError(f"The template must have at least two points along {too_short} to know where the grid ends")
-    return canonical
+def _grid_dims(
+    template: xr.DataArray, *, time_dim: str, lat_dim: str, lon_dim: str, level_dim: str | None
+) -> tuple[str, ...]:
+    """Grid dims in (time, [level], lat, lon) order, checked against the template."""
+    dims = tuple(dim for dim in (time_dim, level_dim, lat_dim, lon_dim) if dim is not None)
+    if set(dims) != set(template.dims):
+        raise ValueError(f"The template's dims {list(template.dims)} must be {list(dims)}, in any order")
+    if missing := set(dims) - set(template.coords):
+        raise ValueError(f"The template is missing coordinates for {sorted(missing)}")
+    return dims
 
 
 def _validate_events(events: tuple[EventCondition, ...]) -> None:
@@ -258,16 +237,16 @@ def _counts_in_template_order(
     sorted_totals: "Delayed",
     variable: str,
     *,
-    canonical_shape: tuple[int, ...],
+    grid_shape: tuple[int, ...],
     time_chunks: tuple[int, ...],
     to_template_order: list[int],
     template_chunks: tuple[tuple[int, ...], ...] | None,
 ) -> da.Array:
     """One variable's counts as a dask array, one block per time chunk, transposed to the template's dims."""
-    cells_per_step = prod(canonical_shape[1:])
+    cells_per_step = prod(grid_shape[1:])
     blocks = []
     for start, stop in pairwise(accumulate(time_chunks, initial=0)):
-        block_shape = (stop - start, *canonical_shape[1:])
+        block_shape = (stop - start, *grid_shape[1:])
         block = delayed(_scatter_block, pure=True)(sorted_totals, variable, start * cells_per_step, block_shape)
         blocks.append(da.from_delayed(block, shape=block_shape, dtype=np.int32))
     counts = da.concatenate(blocks, axis=0).transpose(to_template_order)
@@ -285,6 +264,10 @@ def grid_observations(
     lat_column: str = "latitude",
     lon_column: str = "longitude",
     level_column: str | None = None,
+    time_dim: str = "time",
+    lat_dim: str = "latitude",
+    lon_dim: str = "longitude",
+    level_dim: str | None = None,
 ) -> xr.Dataset:
     """Count observations, and the events among them, at the nearest grid point of a template.
 
@@ -311,27 +294,34 @@ def grid_observations(
 
     Args:
         observations: Observations, one per row
-        template: Field whose ``time``, ``lat`` and ``lon`` dims, and at most one level dim, in any order, define the
-            grid. Only its coordinates and chunks are used, never its values
+        template: Field whose dims, in any order, define the grid. Only its coordinates and chunks are used, never
+            its values
         events: Conditions to count events for. Each gives a variable named ``n_<column>_gt_<threshold>``
         time_tolerance: Furthest an observation can be from its nearest time step. Defaults to half the median time
             step of the template
         time_column: Column of observation times, naive (taken as UTC) or time zone aware
         lat_column: Column of observation latitudes
         lon_column: Column of observation longitudes, in either ``[0, 360)`` or ``[-180, 180)``
-        level_column: Column of observation levels. Required if, and only if, the template has a level dimension
+        level_column: Column of observation levels. Given if, and only if, ``level_dim`` is given
+        time_dim: Time dim of the template
+        lat_dim: Latitude dim of the template
+        lon_dim: Longitude dim of the template
+        level_dim: Level dim of the template, if it has one
 
     Returns:
         Dataset with ``n_obs`` and one count per event (``int32``, with the template's dims and coordinates), and
         ``n_unlocated`` (a lazy ``int64`` scalar)
 
     Raises:
-        ValueError: If a column is missing from ``observations``, if ``level_column`` is given without a level
-            dimension or vice versa, if the template is missing a dim or coordinate, if events are duplicated, or if
+        ValueError: If a column is missing from ``observations``, if ``level_column`` is given without
+            ``level_dim`` or vice versa, if the template's dims are not the given ones or lack coordinates, if events
+            are duplicated, or if
             the template has a single time step and no ``time_tolerance`` is given
         TypeError: If an event does not have ``column`` and ``threshold`` attributes
     """
-    canonical_dims = _canonical_dims(template, level_column)
+    if (level_dim is None) != (level_column is None):
+        raise ValueError("level_dim and level_column must be given together")
+    grid_dims = _grid_dims(template, time_dim=time_dim, lat_dim=lat_dim, lon_dim=lon_dim, level_dim=level_dim)
     events = tuple(events)
     _validate_events(events)
     level_columns = [] if level_column is None else [level_column]
@@ -340,7 +330,7 @@ def grid_observations(
     if missing_columns:
         raise ValueError(f"The observations are missing columns {missing_columns}")
 
-    times = template[_TIME_DIM].to_numpy().astype("datetime64[ns]")
+    times = template[time_dim].to_numpy().astype("datetime64[ns]")
     refuse_if_no_time_tolerance(time_coord=times, time_tolerance=time_tolerance)
     time_step = _median_time_step(times)
     if time_tolerance is None:
@@ -350,12 +340,11 @@ def grid_observations(
     # Observations further than this from the coverage were loaded for the wrong period, rather than a little wide
     overlap_margin = tolerance if time_step is None else time_step
 
-    canonical_shape = tuple(template.sizes[dim] for dim in canonical_dims)
-    level_dims = canonical_dims[1:-2]
-    longitudes = template[_LON_DIM].to_numpy()
+    grid_shape = tuple(template.sizes[dim] for dim in grid_dims)
+    longitudes = template[lon_dim].to_numpy()
     locator = _Locator(
         time_tolerance_ns=int(tolerance.astype(np.int64)),
-        canonical_shape=canonical_shape,
+        grid_shape=grid_shape,
         is_longitude_periodic=is_periodic_longitude(longitudes),
         time_column=time_column,
         lat_column=lat_column,
@@ -374,8 +363,8 @@ def grid_observations(
         _locate_partition,
         # Each coordinate goes into the graph once, rather than into every partition's task
         delayed(times.view(np.int64)),
-        delayed(template[level_dims[0]].to_numpy()) if level_dims else None,
-        delayed(template[_LAT_DIM].to_numpy()),
+        delayed(template[level_dim].to_numpy()) if level_dim is not None else None,
+        delayed(template[lat_dim].to_numpy()),
         delayed(longitudes),
         locator,
         meta=pd.DataFrame({name: np.array([], dtype=np.int64) for name in [_FLAT_INDEX, *variables]}),
@@ -393,8 +382,8 @@ def grid_observations(
     )
 
     template_dims = tuple(str(dim) for dim in template.dims)
-    to_template_order = [canonical_dims.index(dim) for dim in template_dims]
-    time_chunks: tuple[int, ...] = template.chunksizes.get(_TIME_DIM, (times.size,))
+    to_template_order = [grid_dims.index(dim) for dim in template_dims]
+    time_chunks: tuple[int, ...] = template.chunksizes.get(time_dim, (times.size,))
     thresholds = {name: (column, threshold) for column, threshold, name in locator.events}
     data_vars = {
         variable: (
@@ -402,7 +391,7 @@ def grid_observations(
             _counts_in_template_order(
                 sorted_totals,
                 variable,
-                canonical_shape=canonical_shape,
+                grid_shape=grid_shape,
                 time_chunks=time_chunks,
                 to_template_order=to_template_order,
                 template_chunks=template.chunks,

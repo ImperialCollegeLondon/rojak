@@ -243,30 +243,20 @@ class AmdarDataHarmoniser:
                 assert_never(unreachable)
 
     def _gridded_counts(self, events: list[_ObservedTurbulenceEvent]) -> xr.Dataset:
-        """Observation and event counts per cell of the grid prototype, in the prototype's dimension order.
-
-        ``grid_observations`` expects ``time``, ``lat`` and ``lon`` dims, so the prototype is renamed to match. The
-        counts are used only through their data, which is in the prototype's dimension order, so the dims are not
-        renamed back.
-        """
-        to_gridding_dims = {
-            name: gridding_name
-            for name, gridding_name in (
-                (self._time_coord, "time"),
-                (self._latitude_coord, "lat"),
-                (self._longitude_coord, "lon"),
-            )
-            if name != gridding_name
-        }
+        """Observation and event counts per cell of the grid prototype, in the prototype's dimension order."""
         return grid_observations(
             self.observational_data,
-            self._grid_prototype.rename(to_gridding_dims),
+            self._grid_prototype,
             events=events,
             time_tolerance=self._time_window_delta,
             time_column=self.time_column,
             lat_column=self.latitude_column,
             lon_column=self.longitude_column,
             level_column=self.level_column,
+            time_dim=self._time_coord,
+            lat_dim=self._latitude_coord,
+            lon_dim=self._longitude_coord,
+            level_dim=self._level_coord,
         )
 
     def _on_grid_prototype(self, data: da.Array, name: str) -> xr.DataArray:

@@ -31,12 +31,12 @@ LAT = np.array([-1.0, 0.0, 1.0, 2.0])
 LON = np.array([0.0, 1.0, 2.0, 3.0])
 LEVEL = np.array([850.0, 925.0, 1000.0])
 
-DIMS_2D = [("time", "lat", "lon"), ("lon", "lat", "time"), ("lat", "time", "lon")]
+DIMS_2D = [("time", "latitude", "longitude"), ("longitude", "latitude", "time"), ("latitude", "time", "longitude")]
 DIMS_3D = [
-    ("time", "level", "lat", "lon"),
-    ("level", "lon", "time", "lat"),
-    ("lon", "lat", "level", "time"),
-    ("lat", "time", "lon", "level"),
+    ("time", "level", "latitude", "longitude"),
+    ("level", "longitude", "time", "latitude"),
+    ("longitude", "latitude", "level", "time"),
+    ("latitude", "time", "longitude", "level"),
 ]
 
 
@@ -58,7 +58,7 @@ def make_template(
     chunks: tuple[int, ...] | None = None,
 ) -> xr.DataArray:
     """Template grid with the given dims. Values are never read, so they are zeros (lazy if chunks are given)."""
-    coords: dict[str, np.ndarray] = {"time": time, "lat": lat, "lon": lon}
+    coords: dict[str, np.ndarray] = {"time": time, "latitude": lat, "longitude": lon}
     if level is not None:
         coords["level"] = level
     shape = tuple(len(coords[dim]) for dim in dims)
@@ -109,6 +109,7 @@ def grid(
         events=events,
         time_tolerance=time_tolerance,
         level_column=level_column,
+        level_dim=level_column,
     )
 
 
@@ -176,7 +177,7 @@ def _brute_periodic_lon(value: float, coordinate: np.ndarray) -> int | None:
 
 
 def canonical_dims(template: xr.DataArray) -> tuple[str, ...]:
-    return ("time", "level", "lat", "lon") if "level" in template.dims else ("time", "lat", "lon")
+    return ("time", "level", "latitude", "longitude") if "level" in template.dims else ("time", "latitude", "longitude")
 
 
 def brute_counts(
@@ -205,11 +206,11 @@ def brute_counts(
         index: list[int | None] = [_brute_time(record["datetime"], coords["time"], tolerance_seconds)]
         if "level" in dims:
             index.append(_brute_axis(record["level"], coords["level"]))
-        index.append(_brute_axis(record["latitude"], coords["lat"]))
+        index.append(_brute_axis(record["latitude"], coords["latitude"]))
         if periodic_lon:
-            index.append(_brute_periodic_lon(record["longitude"], coords["lon"]))
+            index.append(_brute_periodic_lon(record["longitude"], coords["longitude"]))
         else:
-            index.append(_brute_axis(record["longitude"], coords["lon"]))
+            index.append(_brute_axis(record["longitude"], coords["longitude"]))
         if any(part is None for part in index):
             n_unlocated += 1
             continue
@@ -259,7 +260,7 @@ class TestOutputStructure:
                 assert np.array_equal(result[dim].to_numpy(), template[dim].to_numpy())
 
     def test_variable_dtypes_and_scalar_unlocated(self) -> None:
-        template = make_template(("time", "lat", "lon"))
+        template = make_template(("time", "latitude", "longitude"))
         result = grid(random_observations(), template, events=(Event("speed", 20.0),))
 
         assert result["n_obs"].dtype == np.int32
@@ -268,7 +269,7 @@ class TestOutputStructure:
         assert result["n_unlocated"].dims == ()
 
     def test_event_variable_names_follow_column_and_threshold(self) -> None:
-        template = make_template(("time", "lat", "lon"))
+        template = make_template(("time", "latitude", "longitude"))
         events = (Event("speed", 20.0), Event("speed", 2.5))
         result = grid(random_observations(), template, events=events)
 
@@ -292,7 +293,7 @@ class TestCountsMatchBruteForce:
         assert_matches_brute(result, obs, template, events=events)
 
     def test_total_located_plus_unlocated_equals_rows(self) -> None:
-        template = make_template(("time", "level", "lat", "lon"), level=LEVEL)
+        template = make_template(("time", "level", "latitude", "longitude"), level=LEVEL)
         obs = random_observations()
         result = grid(obs, template)
 
@@ -309,9 +310,9 @@ class TestNearestAndTies:
         ],
     )
     def test_latitude_nearest_with_tie_to_larger(self, lat: float, expected_lat: float) -> None:
-        template = make_template(("time", "lat", "lon"))
+        template = make_template(("time", "latitude", "longitude"))
         cell = single_cell(grid(one_row(lat, 1.0), template))
-        assert float(cell["lat"]) == expected_lat
+        assert float(cell["latitude"]) == expected_lat
 
     @pytest.mark.parametrize(
         ("lon", "expected_lon"),
@@ -321,14 +322,14 @@ class TestNearestAndTies:
         ],
     )
     def test_longitude_nearest_with_tie_to_larger(self, lon: float, expected_lon: float) -> None:
-        template = make_template(("time", "lat", "lon"))
+        template = make_template(("time", "latitude", "longitude"))
         cell = single_cell(grid(one_row(0.0, lon), template))
-        assert float(cell["lon"]) == expected_lon
+        assert float(cell["longitude"]) == expected_lon
 
     def test_descending_latitude_tie_goes_to_larger_value_not_lower_index(self) -> None:
-        template = make_template(("time", "lat", "lon"), lat=LAT[::-1])
+        template = make_template(("time", "latitude", "longitude"), lat=LAT[::-1])
         cell = single_cell(grid(one_row(0.5, 1.0), template))
-        assert float(cell["lat"]) == 1.0
+        assert float(cell["latitude"]) == 1.0
 
     @pytest.mark.parametrize(
         ("level", "expected_level"),
@@ -338,13 +339,13 @@ class TestNearestAndTies:
         ],
     )
     def test_level_nearest_with_tie_to_larger(self, level: float, expected_level: float) -> None:
-        template = make_template(("time", "level", "lat", "lon"), level=LEVEL)
+        template = make_template(("time", "level", "latitude", "longitude"), level=LEVEL)
         cell = single_cell(grid(one_row(0.0, 1.0, level=level), template))
         assert float(cell["level"]) == expected_level
 
     def test_time_tie_goes_to_later_step(self) -> None:
         # 07:30 is exactly half a step between 06 and 09 UTC
-        template = make_template(("time", "lat", "lon"))
+        template = make_template(("time", "latitude", "longitude"))
         obs = one_row(0.0, 1.0, time=T0 + np.timedelta64(450, "m"))
         cell = single_cell(grid(obs, template, time_tolerance=np.timedelta64(2, "h")))
         assert cell["time"].to_numpy() == TIME[3]
@@ -360,7 +361,7 @@ class TestMissingCoordinatesAreUnlocated:
         ],
     )
     def test_missing_value_is_dropped_and_counted(self, column: str, value: object) -> None:
-        template = make_template(("time", "lat", "lon"))
+        template = make_template(("time", "latitude", "longitude"))
         obs = make_obs([0.0, 1.0, 1.0], [1.0, 2.0, 2.0], [TIME[0], TIME[1], TIME[1]])
         obs.loc[0, column] = value  # type: ignore[call-overload]
         result = grid(obs, template)
@@ -369,7 +370,7 @@ class TestMissingCoordinatesAreUnlocated:
         assert int(result["n_obs"].sum()) == 2
 
     def test_nan_level_is_dropped_and_counted(self) -> None:
-        template = make_template(("time", "level", "lat", "lon"), level=LEVEL)
+        template = make_template(("time", "level", "latitude", "longitude"), level=LEVEL)
         obs = make_obs([0.0, 0.0], [1.0, 1.0], [TIME[0], TIME[0]], level=[np.nan, 925.0])
         result = grid(obs, template)
 
@@ -388,7 +389,7 @@ class TestOffGridDropped:
         ],
     )
     def test_latitude_beyond_outermost_by_more_than_half_a_cell_is_dropped(self, lat: float, kept: bool) -> None:
-        template = make_template(("time", "lat", "lon"))
+        template = make_template(("time", "latitude", "longitude"))
         result = grid(one_row(lat, 1.0), template)
         assert int(result["n_unlocated"]) == (0 if kept else 1)
         assert int(result["n_obs"].sum()) == (1 if kept else 0)
@@ -402,7 +403,7 @@ class TestOffGridDropped:
         ],
     )
     def test_regional_longitude_has_no_wrap_round_the_seam(self, lon: float, kept: bool) -> None:
-        template = make_template(("time", "lat", "lon"))
+        template = make_template(("time", "latitude", "longitude"))
         result = grid(one_row(0.0, lon), template)
         assert int(result["n_unlocated"]) == (0 if kept else 1)
 
@@ -416,7 +417,7 @@ class TestOffGridDropped:
         ],
     )
     def test_level_beyond_outermost_by_more_than_half_end_spacing_is_dropped(self, level: float, kept: bool) -> None:
-        template = make_template(("time", "level", "lat", "lon"), level=LEVEL)
+        template = make_template(("time", "level", "latitude", "longitude"), level=LEVEL)
         result = grid(one_row(0.0, 1.0, level=level), template)
         assert int(result["n_unlocated"]) == (0 if kept else 1)
 
@@ -425,14 +426,14 @@ class TestOffGridDropped:
         # Boundary below 100: half of lower spacing = 50, so drop below 50.
         # Boundary above 500: half of upper spacing = 150, so drop above 650.
         irreg = np.array([100.0, 200.0, 500.0])
-        template = make_template(("time", "level", "lat", "lon"), level=irreg)
+        template = make_template(("time", "level", "latitude", "longitude"), level=irreg)
         assert int(grid(one_row(0.0, 1.0, level=55.0), template)["n_unlocated"]) == 0  # within 50 of 100
         assert int(grid(one_row(0.0, 1.0, level=45.0), template)["n_unlocated"]) == 1  # beyond 50 below 100
         assert int(grid(one_row(0.0, 1.0, level=640.0), template)["n_unlocated"]) == 0  # within 150 of 500
         assert int(grid(one_row(0.0, 1.0, level=660.0), template)["n_unlocated"]) == 1  # beyond 150 above 500
 
     def test_off_grid_observation_is_not_clamped_into_edge_cell(self) -> None:
-        template = make_template(("time", "lat", "lon"))
+        template = make_template(("time", "latitude", "longitude"))
         result = grid(one_row(10.0, 1.0), template)
         assert int(result["n_obs"].sum()) == 0
 
@@ -441,7 +442,7 @@ class TestTimeTolerance:
     def test_default_tolerance_is_half_the_median_step(self) -> None:
         # Hourly steps, so the default tolerance is 30 minutes: 03:20 is kept, 03:40 is outside the usable window
         hourly = T0 + np.arange(4) * np.timedelta64(1, "h")
-        template = make_template(("time", "lat", "lon"), time=hourly)
+        template = make_template(("time", "latitude", "longitude"), time=hourly)
         obs = one_row(0.0, 1.0, time=T0 + np.timedelta64(200, "m"))
         assert int(grid(obs, template).n_obs.sum()) == 1
 
@@ -451,25 +452,25 @@ class TestTimeTolerance:
 
     def test_observation_beyond_explicit_tolerance_is_unlocated(self) -> None:
         # 07:30 is 1.5 h from both 06 and 09; a 1 h tolerance cannot reach either
-        template = make_template(("time", "lat", "lon"))
+        template = make_template(("time", "latitude", "longitude"))
         obs = one_row(0.0, 1.0, time=T0 + np.timedelta64(450, "m"))
         result = grid(obs, template, time_tolerance=np.timedelta64(1, "h"))
         assert int(result["n_unlocated"]) == 1
 
     def test_observation_within_explicit_tolerance_is_located(self) -> None:
-        template = make_template(("time", "lat", "lon"))
+        template = make_template(("time", "latitude", "longitude"))
         obs = one_row(0.0, 1.0, time=T0 + np.timedelta64(10, "h"))
         result = grid(obs, template, time_tolerance=np.timedelta64(2, "h"))
         assert int(result["n_unlocated"]) == 0
         assert int(result["n_obs"].sum()) == 1
 
     def test_single_time_step_without_tolerance_raises(self) -> None:
-        template = make_template(("time", "lat", "lon"), time=TIME[:1])
+        template = make_template(("time", "latitude", "longitude"), time=TIME[:1])
         with pytest.raises(ValueError, match="time_tolerance"):
             grid(one_row(0.0, 1.0), template)
 
     def test_single_time_step_with_explicit_tolerance_is_accepted(self) -> None:
-        template = make_template(("time", "lat", "lon"), time=TIME[:1])
+        template = make_template(("time", "latitude", "longitude"), time=TIME[:1])
         result = grid(one_row(0.0, 1.0), template, time_tolerance=np.timedelta64(1, "h"))
         assert int(result["n_obs"].sum()) == 1
 
@@ -478,34 +479,34 @@ class TestPeriodicLongitude:
     GLOBAL_LON = np.arange(-180.0, 180.0, 0.25)  # 1440 points on [-180, 180)
 
     def test_seam_observation_goes_to_minus_180_cell(self) -> None:
-        template = make_template(("time", "lat", "lon"), lon=self.GLOBAL_LON)
+        template = make_template(("time", "latitude", "longitude"), lon=self.GLOBAL_LON)
         cell = single_cell(grid(one_row(0.0, 179.9), template))
-        assert float(cell["lon"]) == -180.0
+        assert float(cell["longitude"]) == -180.0
 
     def test_seam_observation_below_minus_180_goes_to_minus_180_cell(self) -> None:
-        template = make_template(("time", "lat", "lon"), lon=self.GLOBAL_LON)
+        template = make_template(("time", "latitude", "longitude"), lon=self.GLOBAL_LON)
         cell = single_cell(grid(one_row(0.0, -180.1), template))
-        assert float(cell["lon"]) == -180.0
+        assert float(cell["longitude"]) == -180.0
 
     @pytest.mark.parametrize("lon", [270.0, -90.0], ids=["0_360_convention", "minus180_180_convention"])
     def test_both_longitude_conventions_locate_the_same_cell(self, lon: float) -> None:
-        template = make_template(("time", "lat", "lon"), lon=self.GLOBAL_LON)
+        template = make_template(("time", "latitude", "longitude"), lon=self.GLOBAL_LON)
         cell = single_cell(grid(one_row(0.0, lon), template))
-        assert float(cell["lon"]) == -90.0
+        assert float(cell["longitude"]) == -90.0
 
     def test_observation_in_0_360_convention_on_0_360_grid_wraps_past_zero(self) -> None:
         lon_0_360 = np.arange(0.0, 360.0, 0.25)
-        template = make_template(("time", "lat", "lon"), lon=lon_0_360)
+        template = make_template(("time", "latitude", "longitude"), lon=lon_0_360)
         cell = single_cell(grid(one_row(0.0, -0.2), template))
-        assert float(cell["lon"]) == 359.75
+        assert float(cell["longitude"]) == 359.75
 
     def test_descending_global_longitude_gives_the_same_cell(self) -> None:
-        template = make_template(("time", "lat", "lon"), lon=self.GLOBAL_LON[::-1])
+        template = make_template(("time", "latitude", "longitude"), lon=self.GLOBAL_LON[::-1])
         cell = single_cell(grid(one_row(0.0, 179.9), template))
-        assert float(cell["lon"]) == -180.0
+        assert float(cell["longitude"]) == -180.0
 
     def test_random_mixed_convention_rows_match_brute_force(self) -> None:
-        template = make_template(("time", "level", "lat", "lon"), lon=self.GLOBAL_LON, level=LEVEL)
+        template = make_template(("time", "level", "latitude", "longitude"), lon=self.GLOBAL_LON, level=LEVEL)
         rng = np.random.default_rng(42)
         n = 300
         obs = make_obs(
@@ -530,7 +531,7 @@ class TestCountInvariants:
             assert np.all(result[name].to_numpy() <= result["n_obs"].to_numpy())
 
     def test_event_not_counted_for_unlocated_row(self) -> None:
-        template = make_template(("time", "lat", "lon"))
+        template = make_template(("time", "latitude", "longitude"))
         obs = make_obs([10.0], [1.0], [TIME[0]], speed=[50.0])
         result = grid(obs, template, events=(Event("speed", 20.0),))
 
@@ -538,13 +539,13 @@ class TestCountInvariants:
         assert int(result["n_speed_gt_20"].sum()) == 0
 
     def test_event_is_strictly_greater_than_threshold(self) -> None:
-        template = make_template(("time", "lat", "lon"))
+        template = make_template(("time", "latitude", "longitude"))
         obs = make_obs([0.0, 0.0], [1.0, 1.0], [TIME[0], TIME[0]], speed=[20.0, 20.5])
         result = grid(obs, template, events=(Event("speed", 20.0),))
         assert int(result["n_speed_gt_20"].sum()) == 1
 
     def test_events_with_nan_value_are_not_counted(self) -> None:
-        template = make_template(("time", "lat", "lon"))
+        template = make_template(("time", "latitude", "longitude"))
         obs = make_obs([0.0], [1.0], [TIME[0]], speed=[np.nan])
         result = grid(obs, template, events=(Event("speed", 20.0),))
         assert int(result["n_obs"].sum()) == 1
@@ -553,7 +554,7 @@ class TestCountInvariants:
 
 class TestCoverageTrimming:
     def test_rows_outside_usable_window_are_trimmed_with_warning(self) -> None:
-        template = make_template(("time", "lat", "lon"))
+        template = make_template(("time", "latitude", "longitude"))
         # Coverage is 00 to 09 UTC, so with the default 1.5 h tolerance the usable window is -1.5 h to 10.5 h
         obs = make_obs([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [TIME[0], TIME[1], T0 + np.timedelta64(15, "h")])
         with pytest.warns(UserWarning, match="filters="):
@@ -561,7 +562,7 @@ class TestCoverageTrimming:
         assert kept == 2
 
     def test_no_warning_when_nothing_is_trimmed(self) -> None:
-        template = make_template(("time", "lat", "lon"))
+        template = make_template(("time", "latitude", "longitude"))
         obs = make_obs([0.0], [1.0], [TIME[1]])
         with warnings.catch_warnings():
             warnings.simplefilter("error")
@@ -569,13 +570,13 @@ class TestCoverageTrimming:
             assert int(result["n_obs"].sum()) == 1
 
     def test_observations_entirely_outside_template_time_raise(self) -> None:
-        template = make_template(("time", "lat", "lon"))
+        template = make_template(("time", "latitude", "longitude"))
         obs = make_obs([0.0], [1.0], [T0 + np.timedelta64(400, "D")])
         with pytest.raises(ValueError, match="overlap"):
             grid(obs, template).n_obs.compute()
 
     def test_timezone_aware_times_are_converted_to_utc(self) -> None:
-        template = make_template(("time", "lat", "lon"))
+        template = make_template(("time", "latitude", "longitude"))
         # 01:00 at UTC+01:00 is 00:00 UTC, the first template step
         local = pd.to_datetime(["2020-01-01 01:00"]).tz_localize("Etc/GMT-1")
         obs = make_obs([0.0], [1.0], [TIME[0]])
@@ -587,7 +588,7 @@ class TestCoverageTrimming:
 class TestPartitionInvariance:
     @pytest.mark.parametrize("npartitions", [1, 4, 7])
     def test_result_independent_of_partition_count(self, npartitions: int) -> None:
-        template = make_template(("time", "level", "lat", "lon"), level=LEVEL)
+        template = make_template(("time", "level", "latitude", "longitude"), level=LEVEL)
         obs = random_observations()
         events = (Event("speed", 20.0),)
         reference = grid(obs, template, events=events, npartitions=1)
@@ -595,7 +596,7 @@ class TestPartitionInvariance:
         assert result.identical(reference)
 
     def test_result_independent_of_row_order(self) -> None:
-        template = make_template(("time", "level", "lat", "lon"), level=LEVEL)
+        template = make_template(("time", "level", "latitude", "longitude"), level=LEVEL)
         obs = random_observations()
         shuffled = obs.sample(frac=1.0, random_state=42).reset_index(drop=True)
         events = (Event("speed", 20.0),)
@@ -606,19 +607,19 @@ class TestPartitionInvariance:
 
 class TestValidation:
     def test_missing_column_raises_value_error(self) -> None:
-        template = make_template(("time", "lat", "lon"))
+        template = make_template(("time", "latitude", "longitude"))
         observations = dd.from_pandas(make_obs([0.0], [1.0], [TIME[0]]).drop(columns=["latitude"]), npartitions=1)
         with pytest.raises(ValueError, match="latitude"):
             grid_observations(observations, template)
 
     def test_level_column_required_for_3d_template(self) -> None:
-        template = make_template(("time", "level", "lat", "lon"), level=LEVEL)
+        template = make_template(("time", "level", "latitude", "longitude"), level=LEVEL)
         observations = dd.from_pandas(make_obs([0.0], [1.0], [TIME[0]], level=[925.0]), npartitions=1)
         with pytest.raises(ValueError, match="level"):
             grid_observations(observations, template)
 
     def test_level_column_refused_for_2d_template(self) -> None:
-        template = make_template(("time", "lat", "lon"))
+        template = make_template(("time", "latitude", "longitude"))
         observations = dd.from_pandas(make_obs([0.0], [1.0], [TIME[0]], level=[925.0]), npartitions=1)
         with pytest.raises(ValueError, match="level"):
             grid_observations(observations, template, level_column="level")
@@ -628,7 +629,7 @@ class TestValidation:
         [pytest.param("speed > 20", id="string"), pytest.param((("speed", 20.0)), id="tuple")],
     )
     def test_event_without_protocol_attributes_raises_type_error(self, bad_event: object) -> None:
-        template = make_template(("time", "lat", "lon"))
+        template = make_template(("time", "latitude", "longitude"))
         observations = dd.from_pandas(make_obs([0.0], [1.0], [TIME[0]]), npartitions=1)
         with pytest.raises(TypeError):
             grid_observations(observations, template, events=(bad_event,))  # type: ignore[arg-type]
@@ -643,7 +644,7 @@ class TestGraph:
     def _global_template(n_time: int, n_lat: int, n_lon: int, chunks: tuple[int, ...]) -> xr.DataArray:
         time = T0 + np.arange(n_time) * np.timedelta64(1, "h")
         return make_template(
-            ("time", "lat", "lon"),
+            ("time", "latitude", "longitude"),
             time=time,
             lat=np.linspace(-90.0, 90.0, n_lat),
             lon=np.linspace(0.0, 360.0, n_lon, endpoint=False),
@@ -662,7 +663,7 @@ class TestGraph:
             )
 
     def test_computing_outputs_together_runs_each_task_once_and_is_cheaper(self) -> None:
-        template = make_template(("time", "lat", "lon"))
+        template = make_template(("time", "latitude", "longitude"))
         result = grid(
             random_observations().drop(columns=["level"]), template, events=(Event("speed", 20.0),), npartitions=4
         )
