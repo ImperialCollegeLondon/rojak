@@ -211,7 +211,7 @@ def _scatter_block(
     return block.reshape(block_shape)
 
 
-def _grid_dims(
+def _check_grid_dims(
     template: xr.DataArray, *, time_dim: str, lat_dim: str, lon_dim: str, level_dim: str | None
 ) -> tuple[str, ...]:
     """Grid dims in (time, [level], lat, lon) order, checked against the template."""
@@ -321,12 +321,16 @@ def grid_observations(
     """
     if (level_dim is None) != (level_column is None):
         raise ValueError("level_dim and level_column must be given together")
-    grid_dims = _grid_dims(template, time_dim=time_dim, lat_dim=lat_dim, lon_dim=lon_dim, level_dim=level_dim)
+    grid_dims = _check_grid_dims(template, time_dim=time_dim, lat_dim=lat_dim, lon_dim=lon_dim, level_dim=level_dim)
+
     events = tuple(events)
     _validate_events(events)
+
     level_columns = [] if level_column is None else [level_column]
-    columns = list(dict.fromkeys([time_column, lat_column, lon_column, *level_columns, *(e.column for e in events)]))
-    missing_columns = [column for column in columns if column not in observations.columns]
+    required_columns = list(
+        dict.fromkeys([time_column, lat_column, lon_column, *level_columns, *(e.column for e in events)])
+    )
+    missing_columns = [column for column in required_columns if column not in observations.columns]
     if missing_columns:
         raise ValueError(f"The observations are missing columns {missing_columns}")
 
@@ -355,7 +359,7 @@ def grid_observations(
     variables = [N_OBS, *(name for _, _, name in locator.events)]
 
     trimmed = trim_observations(
-        observations=observations[columns],
+        observations=observations[required_columns],
         usable=usable_window(times, analysis_period=None, time_tolerance=tolerance),
         time_column=time_column,
     )
