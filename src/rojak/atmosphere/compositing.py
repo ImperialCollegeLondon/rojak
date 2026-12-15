@@ -12,6 +12,9 @@ There are two ways to specify the centres:
   composite several fields on the same grid about the same centres, use :class:`CompositeAboutPoints` to only
   locate and group the centres once.
 
+To composite the gridded counts of :func:`rojak.core.gridding.grid_observations` about extrema and sum over them,
+use :func:`composite_counts_about_extrema`.
+
 The re-projection of a single field about a single centre is implemented in
 :mod:`rojak.atmosphere._compositing_kernels`.
 """
@@ -20,7 +23,7 @@ import functools
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, assert_never, overload
+from typing import TYPE_CHECKING, Any, Final, assert_never, overload
 
 import dask.array as da
 import dask.dataframe as dd
@@ -30,6 +33,7 @@ from dask.dataframe.dispatch import make_meta
 from dask.delayed import delayed
 
 from rojak.atmosphere._compositing_kernels import bilinear_project_about_centre, project_about_centre
+from rojak.core.gridding import N_OBS
 from rojak.core.indexing import nearest_index
 from rojak.core.longitude import is_periodic_longitude
 
@@ -1207,3 +1211,123 @@ def composite_about_points(
         centre_dim_name=centre_dim_name,
         lat_lon_buffer=lat_lon_buffer,
     )(target_data)
+
+
+# Name of the centre count in the output of composite_counts_about_extrema, read by the modules that use the sums
+N_CENTRES: Final[str] = "n_centres"
+
+
+def composite_counts_about_extrema(
+    counts: xr.Dataset,
+    extrema: xr.Dataset,
+    *,
+    time_dim_name: str = "time",
+    lat_dim_name: str = "latitude",
+    lon_dim_name: str = "longitude",
+    max_km_extent: float,
+    grid_km_spacing: float,
+    interpolation: CompositeInterpolation = CompositeInterpolation.BILINEAR,
+    is_only_extrema_region: bool = False,
+    vert_dim_name: str | None = None,
+) -> xr.Dataset:
+    """Composite gridded counts about every extremum, then sum over the extrema.
+
+    The variables with the grid's dims (``n_obs`` and each ``n_<event>``; not the scalar ``n_unlocated``) are cast to
+    float32 and composited together with :func:`composite_about_extrema`, so every variable shares one projection per
+    extremum. The composites are then summed over the extrema in float64, skipping NaN. Only the number of
+    extrema per time step is computed, as in :func:`composite_about_extrema`.
+
+    Sums that are to be compared with each other (e.g. a feature and its controls) should all be built here, with the
+    same settings, so that they are composited the same way. For the composite of each extremum, call
+    :func:`composite_about_extrema` directly.
+
+    The composited values are per-cell densities, not counts: the interpolation is linear but doesn't conserve totals.
+    Ratios (e.g. an event rate) are therefore valid; absolute numbers are "observations per grid cell". With
+    ``is_only_extrema_region=True``, each extremum is composited over its own region only. Two extrema whose filtered
+    values are equal share one region, so its cells count for both.
+
+    ``n_centres`` is the number of extrema whose composite of ``n_obs`` is finite at each km point:
+
+    - with ``is_only_extrema_region=False``, the extrema whose km grid reaches that point within the data's domain. A
+      point with no observations is ``0``, not NaN, so it still counts: zero traffic is data;
+    - with ``is_only_extrema_region=True``, the extrema whose own region covers that point, minus a rim
+      at the regions' edges where the masked NaNs propagate through the interpolation (about one cell with
+      :attr:`CompositeInterpolation.BILINEAR`; with :attr:`CompositeInterpolation.GRIDDATA`, the triangles that touch
+      a masked point).
+
+    Memory: the latitude, longitude and vertical dims are rechunked to one chunk each and the time chunks are kept.
+    Each task holds ``(1 + number of events) x (time chunk x levels x lat x lon) x 4`` bytes of input, so subset the
+    counts to the region of interest before compositing.
+
+    Args:
+        counts (xarray.Dataset): Gridded counts on a ``(time_dim_name, [vert_dim_name,] lat_dim_name, lon_dim_name)``
+            grid, as returned by :func:`rojak.core.gridding.grid_observations`. May be dask-backed. Not modified.
+        extrema (xarray.Dataset): Extrema on the grid of ``counts``, as returned by
+            :func:`~rojak.atmosphere.regions.identify_circular_extrema`: ``local_extrema`` and, if
+            ``is_only_extrema_region`` is ``True``, ``extrema_filtered``, each with exactly the dims
+            ``(time_dim_name, lat_dim_name, lon_dim_name)``. See :func:`composite_about_extrema`.
+        time_dim_name (str): Name of the time dim of ``counts`` and ``extrema``. Keyword only. Defaults to
+            ``"time"``.
+        lat_dim_name (str): Name of the latitude dim. Keyword only. Defaults to ``"latitude"``.
+        lon_dim_name (str): Name of the longitude dim. Keyword only. Defaults to ``"longitude"``.
+        max_km_extent (float): Half-width of the km grid. Keyword only.
+        grid_km_spacing (float): Spacing of the km grid. Keyword only.
+        interpolation (CompositeInterpolation): Interpolation onto the km grid. Keyword only. Defaults to
+            :attr:`CompositeInterpolation.BILINEAR`.
+        is_only_extrema_region (bool): If ``True``, each extremum is composited over its own region only. Keyword
+            only. Defaults to ``False``.
+        vert_dim_name (str | None): Name of the vertical dim of ``counts``, if it has one. Keyword only.
+
+    Returns:
+        xarray.Dataset: Lazy, with dims ``([vert_dim_name,] y_km, x_km)``: the summed ``n_obs`` and
+        ``n_<event>`` in float64, and ``n_centres`` as an integer. Its attributes ``max_km_extent``,
+        ``grid_km_spacing``, ``interpolation`` and ``is_only_extrema_region`` record the settings, so that sums can be
+        checked to have been composited the same way before they are compared.
+
+    Raises:
+        ValueError: If ``counts`` has no variable with the grid's dims, if those variables have a dim that is not
+            one of the grid's (e.g. a level dim without ``vert_dim_name``), or as :func:`composite_about_extrema`.
+    """
+    vert_dims: list[str] = [vert_dim_name] if vert_dim_name is not None else []
+    grid_dims: set[str] = {time_dim_name, lat_dim_name, lon_dim_name, *vert_dims}
+    grid_variables = [name for name, variable in counts.data_vars.items() if grid_dims <= set(variable.dims)]
+    if not grid_variables:
+        raise ValueError(
+            f"counts must have at least one variable with the dims {sorted(grid_dims)}, such as the n_obs of "
+            f"grid_observations; got the variables {list(counts.data_vars)}"
+        )
+    extra_dims = {str(dim) for name in grid_variables for dim in counts[name].dims} - grid_dims
+    if extra_dims:
+        raise ValueError(
+            f"counts has the dims {sorted(extra_dims)} besides {sorted(grid_dims)}; pass vert_dim_name if one of them "
+            "is the vertical dim, or select along them before compositing"
+        )
+
+    # float32, not float64: the composite stacks the variables, so float64 would double the memory of each
+    gridded = counts[grid_variables].astype(np.float32)
+
+    interpolation = CompositeInterpolation(interpolation)
+    # Only exists until the sum below removes it
+    extrema_dim = "n_extrema"
+    composited = composite_about_extrema(
+        gridded,
+        extrema,
+        time_dim_name=time_dim_name,
+        num_extrema_dim=extrema_dim,
+        lat_dim_name=lat_dim_name,
+        lon_dim_name=lon_dim_name,
+        vert_dim_name=vert_dim_name,
+        max_km_extent=max_km_extent,
+        grid_km_spacing=grid_km_spacing,
+        is_only_extrema_region=is_only_extrema_region,
+        interpolation=interpolation,
+    )
+    # float64, so summing thousands of float32 composites doesn't lose precision
+    summed = composited.sum(extrema_dim, dtype=np.float64, skipna=True)
+    n_centres = composited[N_OBS].notnull().sum(extrema_dim)
+    return summed.assign({N_CENTRES: n_centres}).assign_attrs(
+        max_km_extent=max_km_extent,
+        grid_km_spacing=grid_km_spacing,
+        interpolation=interpolation,
+        is_only_extrema_region=bool(is_only_extrema_region),
+    )
