@@ -43,8 +43,8 @@ from rojak.core._coverage import (
     usable_window,
 )
 from rojak.core.constants import LONGITUDE_PERIOD, MAX_LONGITUDE
-from rojak.core.indexing import is_periodic_longitude, nearest_index, nearest_index_periodic
-from rojak.core.longitude import wrap_longitude
+from rojak.core.indexing import nearest_index, nearest_index_periodic
+from rojak.core.longitude import is_periodic_longitude, wrap_longitude
 from rojak.utilities.types import Limits
 
 if TYPE_CHECKING:
@@ -293,7 +293,7 @@ def grid_observations(
     ``time_tolerance`` from the nearest time step, or if it lies more than half the end spacing beyond the outermost
     latitude, longitude or level. Off-grid observations are dropped, never clamped into the edge cell.
 
-    A global longitude coordinate (see :func:`~rojak.core.indexing.is_periodic_longitude`) wraps across the seam, so
+    A global longitude coordinate (see :func:`~rojak.core.longitude.is_periodic_longitude`) wraps across the seam, so
     no longitude is off it and either longitude convention is accepted (see
     :func:`~rojak.core.indexing.nearest_index_periodic`, which sends a tie across the seam to the smallest
     longitude). On a regional grid, longitudes are converted to the template's convention: ``[-180, 180)`` if it has

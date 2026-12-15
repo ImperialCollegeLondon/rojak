@@ -29,12 +29,9 @@ import xarray as xr
 from dask.dataframe.dispatch import make_meta
 from dask.delayed import delayed
 
-from rojak.atmosphere._compositing_kernels import (
-    bilinear_project_about_centre,
-    is_periodic_longitude,
-    project_about_centre,
-)
+from rojak.atmosphere._compositing_kernels import bilinear_project_about_centre, project_about_centre
 from rojak.core.indexing import nearest_index
+from rojak.core.longitude import is_periodic_longitude
 
 if TYPE_CHECKING:
     from collections.abc import Callable

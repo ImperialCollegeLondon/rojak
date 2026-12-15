@@ -12,9 +12,9 @@ import rojak.atmosphere._compositing_kernels as compositing_kernels
 from rojak.atmosphere._compositing_kernels import (
     bilinear_about_point,
     bilinear_project_about_centre,
-    is_periodic_longitude,
     project_about_centre,
 )
+from rojak.core.longitude import is_periodic_longitude
 
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture

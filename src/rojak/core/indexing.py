@@ -18,8 +18,7 @@ This module provides standalone helper functions for working with coordinates an
 direction-aware value slices (:func:`make_value_based_slice`), detecting regular grid spacing
 (:func:`get_regular_grid_spacing`), mapping data values to their nearest coordinate index on regular and irregular
 grids (:func:`nearest_index`, :func:`map_values_to_nearest_coordinate_index`,
-:func:`map_values_to_nearest_index_irregular_grid`) and on periodic axes (:func:`nearest_index_periodic`, with
-:func:`is_periodic_longitude` to detect a global longitude coordinate) and back
+:func:`map_values_to_nearest_index_irregular_grid`) and on periodic axes (:func:`nearest_index_periodic`) and back
 (:func:`map_index_to_coordinate_value`), reordering a list according to a target order (:func:`map_order`),
 combining an array with shifted copies of itself along a dimension (:func:`shift_and_combine`), masking values with
 NaN (:func:`apply_nan_mask`), and concatenating arrays along a new dimension (:func:`concat_new_dim`).
@@ -250,48 +249,6 @@ def nearest_index_periodic(
     nearest_in_extended = nearest_index(extended, wrapped, tie_break_convention=tie_break_convention)
     # The appended position is the smallest coordinate value one period on
     return ascending_order[nearest_in_extended % coordinate.size]
-
-
-def is_periodic_longitude(lons: np.ndarray) -> bool:
-    """Whether the longitudes cover the whole globe, such that interpolation should wrap across the seam.
-
-    The meridian gap is the gap from the largest longitude, round the globe, to the smallest longitude, i.e.
-    ``360 - (max - min)``. The longitudes are periodic if the seam gap is no larger than the largest spacing between
-    adjacent longitudes, i.e. crossing the seam is no different to crossing any other grid cell. This does not
-    require the longitudes to be regularly spaced or sorted.
-
-    If the seam gap is zero (e.g. ``[0, 360]`` inclusive), the longitudes already cover the seam so they are not
-    treated as periodic.
-
-    Args:
-        lons: 1D array of longitudes in degrees, in either ``[-180, 180)`` or ``[0, 360)``.
-
-    Returns:
-        ``True`` if interpolation should wrap across the seam.
-
-    >>> is_periodic_longitude(np.arange(0, 360, 0.25))
-    True
-    >>> is_periodic_longitude(np.arange(-80, 20.1, 0.25))
-    False
-
-    The longitudes do not need to be regularly spaced
-
-    >>> is_periodic_longitude(np.array([0.0, 0.5, *np.arange(1.0, 360.0, 1.0)]))
-    True
-
-    Including both 0 and 360 degrees means the seam is already covered
-
-    >>> is_periodic_longitude(np.arange(0, 360.1, 0.25))
-    False
-    """
-    if lons.size < 2:  # noqa: PLR2004
-        return False
-    sorted_lons = np.sort(lons)
-    meridian_gap: float = 360.0 - (sorted_lons[-1] - sorted_lons[0])
-    if meridian_gap <= 0 or np.isclose(meridian_gap, 0.0):
-        return False
-    largest_spacing: float = np.diff(sorted_lons).max()
-    return bool(meridian_gap < largest_spacing or np.isclose(meridian_gap, largest_spacing))
 
 
 def map_values_to_nearest_index_irregular_grid(

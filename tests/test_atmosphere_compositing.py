@@ -17,7 +17,6 @@ from dask.callbacks import Callback
 from dask.core import get_dependencies
 
 from rojak.atmosphere import compositing
-from rojak.atmosphere._compositing_kernels import is_periodic_longitude
 from rojak.atmosphere.compositing import (
     CompositeAboutPoints,
     CompositeInterpolation,
@@ -26,6 +25,7 @@ from rojak.atmosphere.compositing import (
     composite_about_points,
 )
 from rojak.atmosphere.regions import ExtremaKind, identify_circular_extrema
+from rojak.core.longitude import is_periodic_longitude
 
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture

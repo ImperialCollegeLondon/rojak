@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from rojak.core.longitude import wrap_longitude, wrap_longitude_offset
+from rojak.core.longitude import is_periodic_longitude, wrap_longitude, wrap_longitude_offset
 
 
 class TestWrapLongitude:
@@ -75,3 +75,35 @@ class TestWrapLongitudeOffset:
         np.testing.assert_allclose(
             wrap_longitude_offset(lons_180, relative_to), wrap_longitude_offset(lons_360, relative_to)
         )
+
+
+class TestIsPeriodicLongitude:
+    @pytest.mark.parametrize(
+        ("lons", "expected"),
+        [
+            pytest.param(np.arange(0.0, 360.0, 0.25), True, id="global_0_360"),
+            pytest.param(np.arange(-180.0, 180.0, 0.25), True, id="global_minus180_180"),
+            pytest.param(np.arange(-80.0, 20.1, 0.25), False, id="regional"),
+            pytest.param(np.arange(0.0, 360.1, 0.25), False, id="seam_covered_by_both_0_and_360"),
+            pytest.param(np.linspace(0.0, 360.0, 361), False, id="seam_covered_inclusive_linspace"),
+            pytest.param(np.arange(0.0, 270.0, 1.0), False, id="sector_of_90_degrees_missing"),
+            pytest.param(np.array([0.0, 0.5, *np.arange(1.0, 360.0, 1.0)]), True, id="irregular_spacing_global"),
+            pytest.param(np.array([0.0, 180.0]), True, id="two_points_gap_equals_spacing"),
+            pytest.param(np.array([10.0]), False, id="single_longitude"),
+            pytest.param(np.arange(359.75, -0.1, -0.25), True, id="global_descending"),
+            pytest.param(
+                np.setdiff1d(np.arange(0.0, 360.0, 1.0), np.arange(100.0, 150.0, 1.0)),
+                True,
+                id="global_with_hole_away_from_seam",
+            ),
+            pytest.param(np.arange(0.0, 350.0, 1.0), False, id="nearly_global"),
+            pytest.param(np.linspace(0, 360, 1441)[:-1], True, id="global_linspace"),
+        ],
+    )
+    def test_classifies_longitudes(self, lons: np.ndarray, expected: bool) -> None:
+        assert is_periodic_longitude(lons) is expected
+
+    def test_order_of_longitudes_does_not_matter(self) -> None:
+        lons = np.arange(-180.0, 180.0, 0.25)
+        shuffled = np.random.default_rng(42).permutation(lons)
+        assert is_periodic_longitude(shuffled) is True

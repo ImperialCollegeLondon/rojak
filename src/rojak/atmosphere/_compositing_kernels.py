@@ -10,9 +10,7 @@ import numpy as np
 import pyproj
 import scipy.interpolate as si
 
-# Defined in core, which atmosphere may import but not the reverse, and re-exported here for existing callers
 from rojak.core.constants import LONGITUDE_PERIOD
-from rojak.core.indexing import is_periodic_longitude  # noqa: F401
 from rojak.core.longitude import wrap_longitude, wrap_longitude_offset
 
 
@@ -235,7 +233,8 @@ def bilinear_project_about_centre(
         centre_lon (float): Longitude of the centre in degrees.
         lats (numpy.ndarray): 1D array of latitude values in degrees, corresponding to axis 0 of ``data_values``.
         lons (numpy.ndarray): 1D array of longitude values in degrees, corresponding to axis 1 of ``data_values``.
-        is_lon_periodic (bool): Whether ``lons`` covers the whole globe, see :func:`is_periodic_longitude`.
+        is_lon_periodic (bool): Whether ``lons`` covers the whole globe, see
+            :func:`~rojak.core.longitude.is_periodic_longitude`.
 
     Returns:
         numpy.ndarray: Data field interpolated onto the km grid, of shape ``(n_km, n_km, *trailing)`` with the axes
