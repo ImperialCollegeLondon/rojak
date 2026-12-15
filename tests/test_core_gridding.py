@@ -439,16 +439,17 @@ class TestOffGridDropped:
 
 
 class TestTimeTolerance:
-    def test_default_tolerance_is_half_the_median_step(self) -> None:
-        # Hourly steps, so the default tolerance is 30 minutes: 03:20 is kept, 03:40 is outside the usable window
+    def test_default_tolerance_is_the_median_step(self) -> None:
+        # Hourly steps, so the default tolerance is 1 hour: the whole hour after the last step is kept
         hourly = T0 + np.arange(4) * np.timedelta64(1, "h")
         template = make_template(("time", "latitude", "longitude"), time=hourly)
-        obs = one_row(0.0, 1.0, time=T0 + np.timedelta64(200, "m"))
+        obs = one_row(0.0, 1.0, time=T0 + np.timedelta64(239, "m"))
         assert int(grid(obs, template).n_obs.sum()) == 1
 
-        far = one_row(0.0, 1.0, time=T0 + np.timedelta64(220, "m"))
+        # A row inside the window keeps the observations overlapping the field, so only the late row is dropped
+        both = make_obs([0.0, 0.0], [1.0, 1.0], [T0, T0 + np.timedelta64(250, "m")])
         with pytest.warns(UserWarning, match="outside the usable window"):
-            assert int(grid(far, template).n_obs.sum()) == 0
+            assert int(grid(both, template).n_obs.sum()) == 1
 
     def test_observation_beyond_explicit_tolerance_is_unlocated(self) -> None:
         # 07:30 is 1.5 h from both 06 and 09; a 1 h tolerance cannot reach either

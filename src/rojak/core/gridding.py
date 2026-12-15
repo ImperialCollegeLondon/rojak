@@ -297,7 +297,7 @@ def grid_observations(
         template: Field whose dims, in any order, define the grid. Only its coordinates and chunks are used, never
             its values
         events: Conditions to count events for. Each gives a variable named ``n_<column>_gt_<threshold>``
-        time_tolerance: Furthest an observation can be from its nearest time step. Defaults to half the median time
+        time_tolerance: Furthest an observation can be from its nearest time step. Defaults to the median time
             step of the template
         time_column: Column of observation times, naive (taken as UTC) or time zone aware
         lat_column: Column of observation latitudes
@@ -339,7 +339,7 @@ def grid_observations(
     time_step = _median_time_step(times)
     if time_tolerance is None:
         assert time_step is not None, "A single time step without a tolerance is refused above"
-        time_tolerance = time_step / 2
+        time_tolerance = time_step
     tolerance = np.timedelta64(time_tolerance, "ns")
     # Observations further than this from the coverage were loaded for the wrong period, rather than a little wide
     overlap_margin = tolerance if time_step is None else time_step
