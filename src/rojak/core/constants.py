@@ -23,6 +23,7 @@ from typing import Final, NamedTuple
 
 MAX_LATITUDE: Final[float] = 90.0
 MAX_LONGITUDE: Final[float] = 180.0
+LONGITUDE_PERIOD: Final[float] = 360.0
 # Physical constants
 GRAVITATIONAL_ACCELERATION: Final[float] = 9.80665  # m / s^2
 GAS_CONSTANT_DRY_AIR: Final[float] = 287  # R_d: J / (K kg)

@@ -27,6 +27,7 @@ import xarray as xr
 from dask.base import is_dask_collection
 from scipy import integrate
 
+from rojak.core.gridding import N_OBS, grid_observations
 from rojak.core.indexing import (
     map_index_to_coordinate_value,
     map_order,
@@ -89,6 +90,19 @@ class ObservationCoordinates(NamedTuple):
 class IndexingFormat(Enum):
     COORDINATES = auto()
     FLAT = auto()
+
+
+@dataclasses.dataclass(frozen=True)
+class _ObservedTurbulenceEvent:
+    """A validation condition in the shape ``grid_observations`` takes as an event."""
+
+    column: str
+    threshold: float
+
+    @property
+    def variable_name(self) -> str:
+        """Name of this event's count in the output of ``grid_observations``, as documented there."""
+        return f"n_{self.column}_gt_{self.threshold:g}"
 
 
 class AmdarDataHarmoniser:
@@ -228,50 +242,63 @@ class AmdarDataHarmoniser:
             case _ as unreachable:
                 assert_never(unreachable)
 
-    def has_observation(self) -> xr.DataArray:
-        raveled_index: da.Array = self.observations_index_to_grid(IndexingFormat.FLAT)
-        store_into: da.Array = da.zeros(self._grid_prototype.size, dtype=bool)
-
-        if raveled_index.size > 0:
-            store_into[raveled_index] = True  # pyright:ignore[reportIndexIssue]
-
-        store_into = store_into.reshape(self._grid_prototype.shape).rechunk(self._grid_prototype.chunks)  # pyright: ignore[reportAttributeAccessIssue]
-
-        return xr.DataArray(
-            data=store_into,
-            coords=self._grid_prototype.coords,
-            dims=self._grid_prototype.dims,
-            name="number_of_observations",
+    def _gridded_counts(self, events: list[_ObservedTurbulenceEvent]) -> xr.Dataset:
+        """Observation and event counts per cell of the grid prototype, in the prototype's dimension order."""
+        return grid_observations(
+            self.observational_data,
+            self._grid_prototype,
+            events=events,
+            time_tolerance=self._time_window_delta,
+            time_column=self.time_column,
+            lat_column=self.latitude_column,
+            lon_column=self.longitude_column,
+            level_column=self.level_column,
+            time_dim=self._time_coord,
+            lat_dim=self._latitude_coord,
+            lon_dim=self._longitude_coord,
+            level_dim=self._level_coord,
         )
+
+    def _on_grid_prototype(self, data: da.Array, name: str) -> xr.DataArray:
+        return xr.DataArray(data=data, coords=self._grid_prototype.coords, dims=self._grid_prototype.dims, name=name)
+
+    def has_observation(self) -> xr.DataArray:
+        """Whether each cell of the grid prototype has at least one observation.
+
+        Each observation is located at its nearest grid point, with a tie going to the larger coordinate value.
+        Observations off the grid, or further than the time window delta from every time step, are dropped.
+
+        Returns:
+            Lazy boolean array on the grid prototype, named ``number_of_observations``
+        """
+        counts = self._gridded_counts([])
+        return self._on_grid_prototype((counts[N_OBS] > 0).data, "number_of_observations")
 
     def grid_has_positive_turbulence_observation(
         self, positive_obs_condition: "list[DiagnosticValidationCondition]"
     ) -> xr.Dataset:
-        assert {condition.observed_turbulence_column_name for condition in positive_obs_condition}.issubset(
-            self.observational_data.columns
-        )
-        # Persist as it is used for each condition
-        raveled_index: da.Array = self.observations_index_to_grid(IndexingFormat.FLAT).persist()
+        """Whether each cell of the grid prototype has any observation meeting each condition.
 
-        data_vars: dict[str, xr.DataArray] = {}
-        for condition in positive_obs_condition:
-            was_observed: da.Array = (
-                self.observational_data[condition.observed_turbulence_column_name] > condition.value_greater_than
-            ).to_dask_array(lengths=True)
+        A cell is positive for a condition when any observation located in it has a value in the condition's column
+        strictly greater than its threshold. Locating is as in :meth:`has_observation`.
 
-            store_into_dataarray: da.Array = da.zeros(self._grid_prototype.size, dtype=bool)
-            store_into_dataarray[raveled_index] = was_observed  # pyright: ignore[reportIndexIssue]
-            store_into_dataarray = store_into_dataarray.reshape(self._grid_prototype.shape).rechunk(  # pyright:ignore[reportAttributeAccessIssue]
-                self._grid_prototype.chunks
+        Args:
+            positive_obs_condition: Conditions, one per observed turbulence column
+
+        Returns:
+            Dataset of lazy boolean arrays on the grid prototype, one per condition, named by its column
+        """
+        events = [
+            _ObservedTurbulenceEvent(
+                column=condition.observed_turbulence_column_name, threshold=condition.value_greater_than
             )
-
-            data_vars[condition.observed_turbulence_column_name] = xr.DataArray(
-                data=store_into_dataarray.persist(),
-                coords=self._grid_prototype.coords,
-                dims=self._grid_prototype.dims,
-                name=condition.observed_turbulence_column_name,
-            )
-
+            for condition in positive_obs_condition
+        ]
+        counts = self._gridded_counts(events)
+        data_vars = {
+            event.column: self._on_grid_prototype((counts[event.variable_name] > 0).data, event.column)
+            for event in events
+        }
         return xr.Dataset(data_vars=data_vars, coords=self._grid_prototype.coords)
 
     def observation_data_with_indices(self) -> dd.DataFrame:
@@ -444,7 +471,7 @@ class DiagnosticsAmdarVerification:
                     columns=diagnostic_name,
                 )
                 .persist()
-                for diagnostic_name, diagnostic_dataarray in self._turbulence_diagnostics.data_vars.items()  # type: str, xr.DataArray
+                for diagnostic_name, diagnostic_dataarray in self._turbulence_diagnostics.data_vars.items()
             }
         )
 

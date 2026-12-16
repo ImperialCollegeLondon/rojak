@@ -7,6 +7,7 @@ API
    :toctree: generated/
    :recursive:
 
+    atmosphere
     core
     datalib
     orchestrator

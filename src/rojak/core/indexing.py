@@ -18,7 +18,7 @@ This module provides standalone helper functions for working with coordinates an
 direction-aware value slices (:func:`make_value_based_slice`), detecting regular grid spacing
 (:func:`get_regular_grid_spacing`), mapping data values to their nearest coordinate index on regular and irregular
 grids (:func:`nearest_index`, :func:`map_values_to_nearest_coordinate_index`,
-:func:`map_values_to_nearest_index_irregular_grid`) and back
+:func:`map_values_to_nearest_index_irregular_grid`) and on periodic axes (:func:`nearest_index_periodic`) and back
 (:func:`map_index_to_coordinate_value`), reordering a list according to a target order (:func:`map_order`),
 combining an array with shifted copies of itself along a dimension (:func:`shift_and_combine`), masking values with
 NaN (:func:`apply_nan_mask`), and concatenating arrays along a new dimension (:func:`concat_new_dim`).
@@ -192,6 +192,63 @@ def nearest_index(
     nearest_in_coordinate[np.isnan(values)] = 0
 
     return nearest_in_coordinate
+
+
+def nearest_index_periodic(
+    coordinate: "NDArray",
+    values: "NDArray",
+    *,
+    period: float,
+    tie_break_convention: NearestTieBreakConvention = NearestTieBreakConvention.UPPER,
+) -> "NDArray[np.intp]":
+    """
+    Compute the index of the value in ``coordinate`` that is closest to each of ``values`` on a periodic axis
+
+    Distances are measured round the circle, so a value just below the smallest coordinate value plus ``period`` is
+    closest to the smallest coordinate value, e.g. a longitude of 179.9 is closest to -180 on a global
+    ``[-180, 180)`` grid. ``coordinate`` does not need to be regularly spaced or sorted, and ``values`` can be in any
+    convention, e.g. ``[0, 360)`` longitudes on a ``[-180, 180)`` grid.
+
+    The coordinate is sorted ascending and its smallest value, one period on, is appended. Each value is wrapped into
+    ``[min(coordinate), min(coordinate) + period)`` and located with :func:`nearest_index`; the appended position
+    stands for the smallest coordinate value. Ties are broken according to ``tie_break_convention``, so with
+    :attr:`NearestTieBreakConvention.UPPER` a tie across the seam, between the largest coordinate value and the
+    smallest one a period on, goes to the smallest coordinate value. Missing values map to the index of the smallest
+    coordinate value, so callers must handle them first.
+
+    Args:
+        coordinate: 1D array of coordinate values, spanning less than one period
+        values: Values to find the closest index in ``coordinate`` of
+        period: Period of the axis, e.g. ``360.0`` for longitudes in degrees
+        tie_break_convention: Convention used to break ties. Defaults to :attr:`NearestTieBreakConvention.UPPER`
+
+    Returns:
+        Array of the same shape as ``values`` with the index in ``coordinate`` that each value is closest to
+
+    Raises:
+        ValueError: If ``coordinate`` is not 1D
+
+    >>> nearest_index_periodic(np.arange(0.0, 360.0, 90.0), np.array([350.0, 100.0, -50.0]), period=360.0)
+    array([0, 1, 3])
+
+    The coordinate may be descending, and the values in another convention
+
+    >>> nearest_index_periodic(np.array([90.0, 0.0, -90.0, -180.0]), np.array([179.0, 260.0]), period=360.0)
+    array([3, 2])
+    """
+    coordinate = np.asarray(coordinate)
+    values = np.asarray(values)
+    if coordinate.ndim != 1:
+        raise ValueError(f"Coordinate must be 1D not {coordinate.ndim}D")
+
+    ascending_order: np.ndarray = np.argsort(coordinate, kind="stable")
+    ascending: np.ndarray = coordinate[ascending_order]
+    smallest = ascending[0]
+    extended = np.append(ascending, smallest + period)
+    wrapped = smallest + np.mod(values - smallest, period)
+    nearest_in_extended = nearest_index(extended, wrapped, tie_break_convention=tie_break_convention)
+    # The appended position is the smallest coordinate value one period on
+    return ascending_order[nearest_in_extended % coordinate.size]
 
 
 def map_values_to_nearest_index_irregular_grid(

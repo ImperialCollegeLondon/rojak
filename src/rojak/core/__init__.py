@@ -18,7 +18,8 @@ This package provides building blocks used throughout the rest of rojak: generic
 the :class:`~rojak.core.data.CATData`/:class:`~rojak.core.data.CATPrognosticData` interface
 (:mod:`rojak.core.data`), coordinate-aware spatial derivatives (:mod:`rojak.core.derivatives`), atmospheric unit
 conversions such as pressure/altitude (:mod:`rojak.core.calculations`), geometric and geodesic utilities
-(:mod:`rojak.core.geometric`), array/coordinate indexing helpers (:mod:`rojak.core.indexing`), the
+(:mod:`rojak.core.geometric`), array/coordinate indexing helpers (:mod:`rojak.core.indexing`),
+gridded observation counts (:mod:`rojak.core.gridding`), the
 :class:`~rojak.core.analysis.PostProcessor` base class used by post-processing pipelines
 (:mod:`rojak.core.analysis`), and shared physical/model constants (:mod:`rojak.core.constants`).
 """

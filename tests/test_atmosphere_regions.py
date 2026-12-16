@@ -11,17 +11,14 @@ from rojak.atmosphere.regions import (
     DistanceMeasure,
     DistanceMode,
     ExtremaKind,
-    _apply_and_combine_on_n_extrema_groups,
     _parent_region_mask,
     _region_labeller,
-    _stack_extrema,
     apply_extrema_filter,
     chebyshev_distance_from_a_to_b,
     circular_footprint,
     distance_from_a_to_b,
     euclidean_distance_from_a_to_b,
     find_parent_region_of_intersection,
-    identify_and_stack_circular_extrema,
     identify_circular_extrema,
     label_regions,
     nearest_haversine_distance,
@@ -34,8 +31,6 @@ from rojak.turbulence.diagnostic import DiagnosticFactory
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-    from pytest_mock import MockerFixture
 
 
 def test_region_labeller_equiv_scipy_default_3d() -> None:
@@ -656,14 +651,13 @@ class TestIdentifyCircularExtrema:
         ).compute()
         assert isinstance(result, xr.Dataset)
 
-        assert "local_extrema" in result
-        assert "extrema_regions" in result
+        assert set(result.data_vars) == {"local_extrema", "extrema_regions", "extrema_filtered"}
 
         assert result["local_extrema"].dtype == bool
         assert result["extrema_regions"].dtype == bool
+        assert result["extrema_filtered"].dtype == dummy_data.dtype
 
         for data_var_value in result.data_vars.values():
-            assert data_var_value.dtype == bool
             assert set(data_var_value.dims) == set(dummy_data.dims)
             assert set(data_var_value.coords.keys()) == set(dummy_data.coords.keys())
 
@@ -790,247 +784,35 @@ class TestIdentifyCircularExtrema:
         assert isinstance(result, xr.Dataset)
         assert set(result.coords.keys()).issuperset({"lat", "lon"})
 
+    @pytest.mark.parametrize("extrema_kind", [ExtremaKind.MINIMA, ExtremaKind.MAXIMA])
+    def test_extrema_filtered_is_the_extrema_filter_output(self, extrema_kind: ExtremaKind) -> None:
+        dummy_data = self.get_array_with_extrema(extrema_kind)
 
-class TestStackExtrema:
-    target_shape: tuple[int, int] = (161, 441)
-    peak_location_value: int = 2
+        result = identify_circular_extrema(dummy_data, extrema_kind, footprint_radius=self.SMALL_FOOTPRINT_RADIUS)
+        expected = apply_extrema_filter(
+            dummy_data, extrema_kind, footprint=circular_footprint(self.SMALL_FOOTPRINT_RADIUS), axes=(0, 1)
+        )
 
-    @pytest.fixture
-    def simple_extrema_mask(self) -> np.ndarray:
-        """
-        Simple (lat, lon) boolean mask with a single True value at (10, 20).
-        Represents a single extremum location.
-        """
-        mask = np.zeros(self.target_shape, dtype=bool)
-        mask[10, 20] = True
-        return mask
+        xr.testing.assert_equal(result["extrema_filtered"].compute(), expected.compute())
 
-    @pytest.fixture
-    def simple_filtered(self) -> np.ndarray:
-        """
-        Simple (lat, lon) float array with labelled regions.
-        Region label 5.0 is at position (10, 20) matching simple_extrema_mask.
-        """
-        filtered = np.zeros(self.target_shape, dtype=np.float32)
-        filtered[8:13, 18:23] = 5.0  # region around the extremum
-        return filtered
-
-    def test_output_shape_single_extremum_and_dtype_int8(
-        self, simple_extrema_mask: np.ndarray, simple_filtered: np.ndarray
+    def test_regions_of_each_extremum_partition_extrema_regions_on_mslp_data(
+        self, load_mslp_data: xr.DataArray
     ) -> None:
-        """
-        Output shape should be (n_extrema, lat, lon) where n_extrema equals the number of True values in
-        extrema_locations.
-        """
-        result = _stack_extrema(simple_extrema_mask, simple_filtered)
-        n_extrema = simple_extrema_mask.sum()
-        assert result.shape == (
-            n_extrema,
-            simple_extrema_mask.shape[0],
-            simple_extrema_mask.shape[1],
-        )
-        assert result.dtype == np.int8
+        result = identify_circular_extrema(load_mslp_data, ExtremaKind.MINIMA).compute()
+        local_extrema = result["local_extrema"].to_numpy()
+        extrema_filtered = result["extrema_filtered"].to_numpy()
 
-    def test_centre_value_is_2(self, simple_extrema_mask: np.ndarray, simple_filtered: np.ndarray) -> None:
-        """
-        The exact location of each extremum (where extrema_locations is True) must have a value of 2 in the output.
-        """
-        result = _stack_extrema(simple_extrema_mask, simple_filtered)
-        indices = np.argwhere(simple_extrema_mask)
-        for i, (lat_idx, lon_idx) in enumerate(indices):
-            assert result[i, lat_idx, lon_idx] == self.peak_location_value
+        union = np.zeros_like(local_extrema)
+        for step, row, column in np.argwhere(local_extrema):
+            own_region = extrema_filtered[step] == extrema_filtered[step, row, column]
+            assert own_region[row, column]
+            union[step] |= own_region
 
-    def test_region_values_are_1(self, simple_extrema_mask: np.ndarray, simple_filtered: np.ndarray) -> None:
-        """
-        Points that share the same label value as the extremum but are not the centre should have a value of 1.
-        """
-        result = _stack_extrema(simple_extrema_mask, simple_filtered)
-        # Region is 8:13, 18:23 — centre is at 10, 20
-        # All region points except centre should be 1
-        region_mask = simple_filtered == simple_filtered[10, 20]
-        centre_mask = np.zeros_like(region_mask)
-        centre_mask[10, 20] = True
-        region_not_centre = region_mask & ~centre_mask
-        assert np.all(result[0][region_not_centre])
+        np.testing.assert_array_equal(union, result["extrema_regions"].to_numpy())
 
-    def test_non_region_values_are_0(self, simple_extrema_mask: np.ndarray, simple_filtered: np.ndarray) -> None:
-        """Points outside the extremum region should have a value of 0."""
-        result = _stack_extrema(simple_extrema_mask, simple_filtered)
-        outside_region: np.ndarray = simple_filtered != simple_filtered[10, 20]
-        assert not np.any(result[0][outside_region])
-
-    def test_multiple_extrema_produces_correct_slices(self) -> None:
-        """
-        With multiple extrema, each slice should correspond to exactly
-        one extremum with its own region and centre.
-        """
-        mask = np.zeros(self.target_shape, dtype=bool)
-        filtered = np.zeros(self.target_shape, dtype=np.float32)
-
-        # Two distinct extrema with different label values
-        mask[10, 20] = True
-        filtered[8:13, 18:23] = 5.0
-
-        mask[50, 100] = True
-        filtered[48:53, 98:103] = 10.0
-
-        result = _stack_extrema(mask, filtered)
-
-        num_extrema: int = 2
-        assert result.shape[0] == num_extrema
-        assert result[0, 10, 20] == num_extrema
-        assert result[1, 50, 100] == num_extrema
-        # Each slice should only contain its own region
-        assert result[0, 50, 100] == 0
-        assert result[1, 10, 20] == 0
-
-    def test_no_extrema_returns_empty(self) -> None:
-        """
-        When extrema_locations has no True values, output should have zero slices along the first dimension.
-        """
-        mask = np.zeros(self.target_shape, dtype=bool)
-        filtered = np.zeros(self.target_shape, dtype=np.float32)
-        result = _stack_extrema(mask, filtered)
-        assert result.size == 0
-
-
-class TestApplyAndCombineOnNExtremaGroups:
-    @staticmethod
-    def _make_simple_group_dataset() -> xr.Dataset:
-        lat = np.linspace(65.0, 25.0, 161)
-        lon = np.linspace(-100.0, 10.0, 441)
-        time = np.array(
-            ["2025-12-29T00:00", "2025-12-29T06:00", "2025-12-29T12:00", "2025-12-29T18:00"], dtype="datetime64[ns]"
-        )
-
-        n_lat, n_lon, n_time = len(lat), len(lon), len(time)
-        extrema_locations = np.zeros((n_time, n_lat, n_lon), dtype=bool)
-        extrema_locations[:, 10, 20] = True
-        filtered = np.zeros_like(extrema_locations, dtype=np.float32)
-        filtered[:, 8:13, 18:23] = 5.0
-        return xr.Dataset(
-            {
-                "extrema_locations": (["time", "latitude", "longitude"], extrema_locations),
-                "filtered": (["time", "latitude", "longitude"], filtered),
-            },
-            coords={
-                "time": time,
-                "latitude": lat,
-                "longitude": lon,
-                "n_extrema": ("time", np.ones(n_time, dtype=int)),
-            },
-        )
-
-    def test_stack_method_invoked_and_return_is_as_expected(self, mocker: "MockerFixture") -> None:
-        mock_fn = mocker.patch(
-            "rojak.atmosphere.regions._stack_extrema",
-        )
-        ds = self._make_simple_group_dataset()
-        mock_fn.return_value = xr.ones_like(ds["extrema_locations"])
-        result = _apply_and_combine_on_n_extrema_groups(
-            ds,
-            lat_dim_name="latitude",
-            lon_dim_name="longitude",
-            new_dim_name="extrema_count",
-        )
-        mock_fn.assert_called()
-
-        assert isinstance(result, xr.DataArray)
-        assert "n_extrema" in result.dims
-        assert "time" not in result.dims
-        assert "time" in result.coords
-
-    def test_zero_extrema_group_short_circuits(self, mocker: "MockerFixture") -> None:
-        mock_fn = mocker.patch("rojak.atmosphere.regions._stack_extrema")
-        ds = self._make_simple_group_dataset().chunk({"time": 1})
-        ds = ds.assign_coords(n_extrema=("time", np.zeros(ds.sizes["time"], dtype=int)))
-        result = _apply_and_combine_on_n_extrema_groups(
-            ds,
-            lat_dim_name="latitude",
-            lon_dim_name="longitude",
-            new_dim_name="extrema_count",
-        )
-        mock_fn.assert_not_called()
-
-        assert isinstance(result, xr.DataArray)
-        assert result.dtype == np.int8
-        assert result.sizes == {"latitude": 161, "longitude": 441, "n_extrema": 0}
-        assert "time" in result.coords
-
-
-class TestIdentifyAndStackCircularExtrema:
-    def test_raises_if_data_not_3d(self, load_mslp_data: xr.DataArray) -> None:
-        """Should raise ValueError if input data is not 3D."""
-        with pytest.raises(ValueError, match="Target data must be 3D"):
-            identify_and_stack_circular_extrema(
-                load_mslp_data.isel(time=0),
-                ExtremaKind.MINIMA,
-            )
-
-    def test_raises_if_wrong_dims(self, load_mslp_data: xr.DataArray) -> None:
-        """Should raise ValueError if required dimension names are missing."""
-        renamed = load_mslp_data.rename({"latitude": "lat"})
-        with pytest.raises(
-            ValueError, match="Target data must contain the specified time, latitude and longitude dimensions"
-        ):
-            identify_and_stack_circular_extrema(renamed, ExtremaKind.MINIMA)
-
-    def test_identify_and_stack_on_mslp_data(self, load_mslp_data: xr.DataArray) -> None:
-        result = identify_and_stack_circular_extrema(load_mslp_data, ExtremaKind.MINIMA, extrema_threshold_value=100000)
+    def test_minima_on_mslp_data(self, load_mslp_data: xr.DataArray) -> None:
+        result = identify_circular_extrema(load_mslp_data, ExtremaKind.MINIMA, extrema_threshold_value=100000)
 
         # Obtained from manually inspecting the data
         num_minima_in_mslp: int = 22
-
-        # Check that the dimensions and coords are correct
-        assert isinstance(result, xr.DataArray)
-        assert "n_extrema" in result.dims
-        assert "time" in result.coords
-
-        # Check that it produces the correct result
-        assert result["n_extrema"].size == num_minima_in_mslp
-
-        # Check time axis is sorted, i.e. increasing
-        assert (np.diff(result["time"]) >= 0).all()
-
-    def test_zero_extrema_group_spanning_multiple_time_chunks(self) -> None:
-        """Group with no extrema must stack when its timesteps lie in different dask chunks."""
-        rng = np.random.default_rng(0)
-        data = rng.normal(100000, 500, (8, 40, 50))
-        # No minima below the threshold at these timesteps. The zero extrema group is larger than a time chunk, so it
-        #   spans multiple chunks
-        data[[1, 4, 6]] += 5000
-        target = xr.DataArray(
-            data,
-            dims=("time", "latitude", "longitude"),
-            coords={
-                "time": np.arange(8),
-                "latitude": np.linspace(60, 0, 40),
-                "longitude": np.linspace(-40, 40, 50),
-            },
-        )
-
-        expected = identify_and_stack_circular_extrema(
-            target, ExtremaKind.MINIMA, extrema_threshold_value=100000, footprint_radius=5
-        )
-        result = identify_and_stack_circular_extrema(
-            target.chunk({"time": 2}), ExtremaKind.MINIMA, extrema_threshold_value=100000, footprint_radius=5
-        ).compute()
-
-        xr.testing.assert_equal(result, expected)
-        assert not np.isin([1, 4, 6], result["time"]).any()
-
-    def test_no_extrema_returns_empty_stack(self) -> None:
-        rng = np.random.default_rng(0)
-        target = xr.DataArray(
-            rng.normal(100000, 500, (4, 40, 50)),
-            dims=("time", "latitude", "longitude"),
-            coords={"time": np.arange(4), "latitude": np.linspace(60, 0, 40), "longitude": np.linspace(-40, 40, 50)},
-        ).chunk({"time": 1})
-        # Threshold is below every value, so no minima qualify
-        with pytest.warns(UserWarning, match="No extrema identified"):
-            result = identify_and_stack_circular_extrema(
-                target, ExtremaKind.MINIMA, extrema_threshold_value=0, footprint_radius=5
-            ).compute()
-
-        assert result.sizes == {"latitude": 40, "longitude": 50, "n_extrema": 0}
-        assert "time" in result.coords
+        assert int(result["local_extrema"].sum()) == num_minima_in_mslp
