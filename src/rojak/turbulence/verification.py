@@ -471,7 +471,7 @@ class DiagnosticsAmdarVerification:
                     columns=diagnostic_name,
                 )
                 .persist()
-                for diagnostic_name, diagnostic_dataarray in self._turbulence_diagnostics.data_vars.items()  # type: str, xr.DataArray
+                for diagnostic_name, diagnostic_dataarray in self._turbulence_diagnostics.data_vars.items()
             }
         )
 
