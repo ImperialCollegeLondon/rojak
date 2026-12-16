@@ -18,11 +18,11 @@ from dask.core import get_dependencies
 
 from rojak.atmosphere import compositing
 from rojak.atmosphere.compositing import (
-    CompositeAboutPoints,
     CompositeInterpolation,
-    _project_about_centre,
+    DataFramePointCompositor,
+    _project_with_interpolation,
     composite_about_extrema,
-    composite_about_points,
+    composite_about_rows,
 )
 from rojak.atmosphere.regions import ExtremaKind, identify_circular_extrema
 from rojak.core.longitude import is_periodic_longitude
@@ -98,7 +98,7 @@ def _brute_force_composites(
         field = target.sel(time=times[step]).to_numpy()
         if is_only_extrema_region:
             field = np.where(filtered[step] == filtered[step, lat_idx, lon_idx], field, np.nan)
-        composites[i] = _project_about_centre(
+        composites[i] = _project_with_interpolation(
             field,
             km_coords,
             float(lats[lat_idx]),
@@ -123,7 +123,7 @@ def _project_about_extremum(
     """Find the centre of a single bool mask and re-project the field about it, as composite_about_extrema does."""
     km_coords = np.arange(-max_km_extent, max_km_extent + 1, grid_km_spacing)
     (row, column), *_ = np.argwhere(is_centre)
-    return _project_about_centre(
+    return _project_with_interpolation(
         data_values,
         km_coords,
         float(lats[row]),
@@ -737,7 +737,7 @@ class TestCompositeAboutExtremaInterpolation:
         np.testing.assert_allclose(result.to_numpy(), expected, rtol=tolerance, atol=tolerance, equal_nan=True)
 
 
-class TestCompositeAboutPoints:
+class TestCompositeAboutRows:
     @pytest.fixture
     def extrema_and_centres(self, load_mslp_data: xr.DataArray) -> tuple[xr.Dataset, pd.DataFrame]:
         extrema = identify_circular_extrema(load_mslp_data, ExtremaKind.MINIMA, extrema_threshold_value=100000)
@@ -767,7 +767,7 @@ class TestCompositeAboutPoints:
         extrema, centres = extrema_and_centres
         expected = composite_about_extrema(load_mslp_data, extrema).compute()
 
-        result = composite_about_points(
+        result = composite_about_rows(
             load_mslp_data.chunk(time=time_chunk),
             dd.from_pandas(centres, npartitions=num_partitions),
             carry_columns=["extrema_id"],
@@ -784,7 +784,7 @@ class TestCompositeAboutPoints:
     ) -> None:
         _, centres = extrema_and_centres
         composites = {
-            interpolation: composite_about_points(
+            interpolation: composite_about_rows(
                 load_mslp_data.chunk(time=3),
                 dd.from_pandas(centres, npartitions=3),
                 interpolation=interpolation,
@@ -823,7 +823,7 @@ class TestCompositeAboutPoints:
                 "row": [0, 1, 2, 3],
             }
         )
-        result = composite_about_points(
+        result = composite_about_rows(
             target,
             dd.from_pandas(centres, npartitions=2),
             vert_dim_name="pressure_level",
@@ -843,12 +843,12 @@ class TestCompositeAboutPoints:
     def test_raises_if_vert_column_missing(self, load_mslp_data: xr.DataArray) -> None:
         centres = dd.from_pandas(pd.DataFrame({"time": [], "latitude": [], "longitude": []}), npartitions=1)
         with pytest.raises(ValueError, match="vert_dim_name and vert_column"):
-            composite_about_points(load_mslp_data.expand_dims(level=[1.0]), centres, vert_dim_name="level")
+            composite_about_rows(load_mslp_data.expand_dims(level=[1.0]), centres, vert_dim_name="level")
 
     def test_raises_if_column_missing(self, load_mslp_data: xr.DataArray) -> None:
         centres = dd.from_pandas(pd.DataFrame({"time": [], "latitude": []}), npartitions=1)
         with pytest.raises(ValueError, match="missing from centres"):
-            composite_about_points(load_mslp_data, centres)
+            composite_about_rows(load_mslp_data, centres)
 
     @staticmethod
     def _time_index_field(times: np.ndarray) -> xr.DataArray:
@@ -875,7 +875,7 @@ class TestCompositeAboutPoints:
             }
         )
         km_coords = np.arange(-500, 501, 50.0)
-        result = composite_about_points(
+        result = composite_about_rows(
             load_mslp_data.chunk(time=3),
             dd.from_pandas(centres, npartitions=3),
             carry_columns=["row"],
@@ -898,7 +898,7 @@ class TestCompositeAboutPoints:
                 )
                 .to_numpy()
             )
-            composited = result.isel(n_centre=int(np.flatnonzero(result["row"].to_numpy() == row)[0]))
+            composited = result.isel(n_centres=int(np.flatnonzero(result["row"].to_numpy() == row)[0]))
 
             assert composited["time"].to_numpy() == load_mslp_data["time"].sel(time=centre["time"], method="nearest")
             np.testing.assert_array_equal(np.isnan(composited.to_numpy()), np.isnan(expected))
@@ -926,7 +926,7 @@ class TestCompositeAboutPoints:
                 "row": np.arange(num_centres),
             }
         )
-        result = composite_about_points(
+        result = composite_about_rows(
             target,
             dd.from_pandas(centres, npartitions=4),
             carry_columns=["row"],
@@ -963,7 +963,7 @@ class TestCompositeAboutPoints:
     def test_centre_times_normalised_to_utc(self, centre_times: pd.Series) -> None:
         times = pd.date_range("2025-01-01", periods=4, freq="6h").to_numpy()
         centres = pd.DataFrame({"time": centre_times, "latitude": [50.0], "longitude": [-30.0]})
-        result = composite_about_points(
+        result = composite_about_rows(
             self._time_index_field(times).chunk(time=2),
             dd.from_pandas(centres, npartitions=1),
             # Only an exact match with 2025-01-01T06:00 UTC is kept
@@ -989,7 +989,7 @@ class TestCompositeAboutPoints:
             }
         )
         composite = functools.partial(
-            composite_about_points, carry_columns=["row"], max_km_extent=300, grid_km_spacing=50
+            composite_about_rows, carry_columns=["row"], max_km_extent=300, grid_km_spacing=50
         )
         result = composite(load_mslp_data.chunk(time=1), dd.from_pandas(centres, npartitions=3))
         # Only the non-empty time chunks produce blocks
@@ -997,16 +997,16 @@ class TestCompositeAboutPoints:
 
         result = result.compute()
         expected = composite(load_mslp_data.chunk(time=-1), dd.from_pandas(centres, npartitions=1)).compute()
-        assert result.sizes["n_centre"] == num_centres
-        result = result.isel(n_centre=np.argsort(result["row"].to_numpy()))
-        expected = expected.isel(n_centre=np.argsort(expected["row"].to_numpy()))
+        assert result.sizes["n_centres"] == num_centres
+        result = result.isel(n_centres=np.argsort(result["row"].to_numpy()))
+        expected = expected.isel(n_centres=np.argsort(expected["row"].to_numpy()))
         np.testing.assert_array_equal(result["time"].to_numpy(), expected["time"].to_numpy())
         np.testing.assert_array_equal(result.to_numpy(), expected.to_numpy())
 
     def test_raises_if_target_has_unexpected_dims(self, load_mslp_data: xr.DataArray) -> None:
         centres = dd.from_pandas(pd.DataFrame({"time": [], "latitude": [], "longitude": []}), npartitions=1)
         with pytest.raises(ValueError, match="Expected target_data to have dimensions"):
-            composite_about_points(load_mslp_data.expand_dims(level=[1.0]), centres)
+            composite_about_rows(load_mslp_data.expand_dims(level=[1.0]), centres)
 
     @pytest.mark.parametrize("max_centres_per_task", [0, -1])
     def test_raises_if_max_centres_per_task_not_positive(
@@ -1014,12 +1014,12 @@ class TestCompositeAboutPoints:
     ) -> None:
         centres = dd.from_pandas(pd.DataFrame({"time": [], "latitude": [], "longitude": []}), npartitions=1)
         with pytest.raises(ValueError, match="max_centres_per_task must be positive"):
-            composite_about_points(load_mslp_data, centres, max_centres_per_task=max_centres_per_task)
+            composite_about_rows(load_mslp_data, centres, max_centres_per_task=max_centres_per_task)
 
     def test_raises_if_no_centres_within_time_range(self, load_mslp_data: xr.DataArray) -> None:
         centres = pd.DataFrame({"time": pd.to_datetime(["2000-01-01T00:00"]), "latitude": [50.0], "longitude": [-30.0]})
         with pytest.raises(ValueError, match="no centres within the time range"):
-            composite_about_points(
+            composite_about_rows(
                 load_mslp_data, dd.from_pandas(centres, npartitions=1), time_tolerance=np.timedelta64(1, "h")
             )
 
@@ -1060,7 +1060,7 @@ class TestCompositeAboutPoints:
         target = self._time_and_level_field()
         centres = self._random_centres_with_level(target, num_centres=40, seed=9)
         composite = functools.partial(
-            composite_about_points,
+            composite_about_rows,
             vert_dim_name="pressure_level",
             vert_column="level",
             carry_columns=["row"],
@@ -1076,9 +1076,9 @@ class TestCompositeAboutPoints:
             target.chunk(time=2), dd.from_pandas(centres, npartitions=3), group_dim_name="time"
         ).compute()
 
-        assert by_vertical.sizes["n_centre"] == by_time.sizes["n_centre"] == len(centres)
-        by_vertical = by_vertical.isel(n_centre=np.argsort(by_vertical["row"].to_numpy()))
-        by_time = by_time.isel(n_centre=np.argsort(by_time["row"].to_numpy()))
+        assert by_vertical.sizes["n_centres"] == by_time.sizes["n_centres"] == len(centres)
+        by_vertical = by_vertical.isel(n_centres=np.argsort(by_vertical["row"].to_numpy()))
+        by_time = by_time.isel(n_centres=np.argsort(by_time["row"].to_numpy()))
         for coord in ("time", "pressure_level", "centre_latitude", "centre_longitude"):
             np.testing.assert_array_equal(by_vertical[coord].to_numpy(), by_time[coord].to_numpy())
         np.testing.assert_array_equal(by_vertical.to_numpy(), by_time.to_numpy())
@@ -1102,7 +1102,7 @@ class TestCompositeAboutPoints:
         centres = self._random_centres_with_level(target, num_centres=30, seed=10)
         # Only levels 250 and 150 are nearest to these centres
         centres["level"] = np.where(np.arange(len(centres)) % 2 == 0, 255.0, 160.0)
-        result = composite_about_points(
+        result = composite_about_rows(
             target.chunk(pressure_level=1),
             dd.from_pandas(centres, npartitions=2),
             vert_dim_name="pressure_level",
@@ -1117,7 +1117,7 @@ class TestCompositeAboutPoints:
         centres = pd.DataFrame(
             {"time": load_mslp_data["time"].to_numpy()[[1, 5]], "latitude": [50.0, 45.0], "longitude": [-30.0, 0.0]}
         )
-        composite = functools.partial(composite_about_points, max_km_extent=100, grid_km_spacing=50)
+        composite = functools.partial(composite_about_rows, max_km_extent=100, grid_km_spacing=50)
         default = composite(load_mslp_data.chunk(time=2), dd.from_pandas(centres, npartitions=1))
         explicit = composite(
             load_mslp_data.chunk(time=2), dd.from_pandas(centres, npartitions=1), group_dim_name="time"
@@ -1150,9 +1150,9 @@ class TestCompositeAboutPoints:
             target = target.expand_dims({"ensemble": [0], "pressure_level": [500.0]})
         centres = dd.from_pandas(pd.DataFrame({"time": [], "latitude": [], "longitude": []}), npartitions=1)
         with pytest.raises(ValueError, match=match):
-            composite_about_points(target, centres, group_dim_name=group_dim_name, vert_dim_name=vert_dim_name)
+            composite_about_rows(target, centres, group_dim_name=group_dim_name, vert_dim_name=vert_dim_name)
 
-    def test_class_on_dataset_matches_composite_about_points(self, load_mslp_data: xr.DataArray) -> None:
+    def test_class_on_dataset_matches_composite_about_rows(self, load_mslp_data: xr.DataArray) -> None:
         centres = pd.DataFrame(
             {
                 "time": load_mslp_data["time"].to_numpy()[[1, 5, 6]],
@@ -1162,11 +1162,11 @@ class TestCompositeAboutPoints:
         )
         dataset = xr.Dataset({"mslp": load_mslp_data, "mslp_doubled": 2 * load_mslp_data}).chunk(time=3)
         kwargs: dict[str, Any] = {"max_km_extent": 100, "grid_km_spacing": 50, "max_centres_per_task": 2}
-        composite = CompositeAboutPoints.from_centres(dataset, dd.from_pandas(centres, npartitions=2), **kwargs)
+        composite = DataFramePointCompositor.from_centres(dataset, dd.from_pandas(centres, npartitions=2), **kwargs)
 
         result = dataset.map(composite).compute()
         for name, field in dataset.data_vars.items():
-            expected = composite_about_points(field, dd.from_pandas(centres, npartitions=2), **kwargs).compute()
+            expected = composite_about_rows(field, dd.from_pandas(centres, npartitions=2), **kwargs).compute()
             # Dataset.map() copies the attributes of the dataset's coordinates, e.g. those of time
             xr.testing.assert_equal(result[name], expected.rename(name))
 
@@ -1177,7 +1177,7 @@ class TestCompositeAboutPoints:
         centres = pd.DataFrame(
             {"time": load_mslp_data["time"].to_numpy()[[1]], "latitude": [50.0], "longitude": [-30.0]}
         )
-        composite = CompositeAboutPoints.from_centres(
+        composite = DataFramePointCompositor.from_centres(
             load_mslp_data, dd.from_pandas(centres, npartitions=1), max_km_extent=100, grid_km_spacing=50
         )
         with pytest.raises(ValueError, match="Coordinate 'time' of target_data differs"):
@@ -1445,7 +1445,7 @@ class TestCompositeAboutExtremaRegionMask:
         self, field: np.ndarray, mask: np.ndarray, lat_idx: int, lon_idx: int, interpolation: CompositeInterpolation
     ) -> np.ndarray:
         """Independent reference: the field kept inside ``mask``, projected about one centre with the kernels."""
-        return _project_about_centre(
+        return _project_with_interpolation(
             np.where(mask, field, np.nan),
             np.arange(-self.max_km_extent, self.max_km_extent + 1, self.grid_km_spacing),
             float(self.lats[lat_idx]),
@@ -1770,7 +1770,7 @@ class TestCompositeBlockAboutExtrema:
         self, field_of_step: np.ndarray, row: int, column: int, interpolation: CompositeInterpolation
     ) -> np.ndarray:
         """Independent reference: the kernel-level projection about one centre."""
-        return _project_about_centre(
+        return _project_with_interpolation(
             field_of_step,
             np.arange(-self.max_km_extent, self.max_km_extent + 1, self.grid_km_spacing),
             float(self.lats[row]),

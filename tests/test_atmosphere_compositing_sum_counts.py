@@ -1,4 +1,4 @@
-"""Tests for :func:`rojak.atmosphere.compositing.composite_counts_about_extrema`.
+"""Tests for :func:`rojak.atmosphere.compositing.sum_counts_about_extrema`.
 
 The composite-and-sum is checked against a brute force that calls the per-low kernels
 :func:`~rojak.atmosphere._compositing_kernels.project_about_centre` and
@@ -19,7 +19,7 @@ import xarray as xr
 from dask.local import get_sync
 
 from rojak.atmosphere._compositing_kernels import bilinear_project_about_centre, project_about_centre
-from rojak.atmosphere.compositing import CompositeInterpolation, composite_counts_about_extrema
+from rojak.atmosphere.compositing import CompositeInterpolation, sum_counts_about_extrema
 
 LATITUDES: np.ndarray = np.arange(40.0, 60.0 + 0.5, 0.5)
 LONGITUDES: np.ndarray = np.arange(-20.0, 0.0 + 0.5, 0.5)
@@ -87,7 +87,7 @@ def _brute_composite(
 
     With ``is_only_extrema_region``, each low's field is masked outside its own region: where ``extrema_filtered``
     differs from its value at the low's centre.
-    Written from the kernels' documented signatures, not from ``composite_counts_about_extrema``.
+    Written from the kernels' documented signatures, not from ``sum_counts_about_extrema``.
     """
     km = _km_grid()
     lats = counts["latitude"].to_numpy()
@@ -116,14 +116,14 @@ def _brute_composite(
     return sums, n_centres
 
 
-def _composite_counts(
+def _sum_counts(
     counts: xr.Dataset,
     extrema: xr.Dataset,
     *,
     interpolation: CompositeInterpolation = CompositeInterpolation.BILINEAR,
     is_only_extrema_region: bool = False,
 ) -> xr.Dataset:
-    return composite_counts_about_extrema(
+    return sum_counts_about_extrema(
         counts,
         extrema,
         max_km_extent=MAX_KM,
@@ -133,7 +133,7 @@ def _composite_counts(
     )
 
 
-class TestCompositeCountsMatchesBruteForce:
+class TestSumCountsMatchesBruteForce:
     @pytest.mark.parametrize("interpolation", [CompositeInterpolation.BILINEAR, CompositeInterpolation.GRIDDATA])
     @pytest.mark.parametrize("is_only_extrema_region", [False, True], ids=["whole-field", "extrema-region"])
     def test_summed_counts_match_per_low_kernel_projection(
@@ -142,7 +142,7 @@ class TestCompositeCountsMatchesBruteForce:
         counts = _counts()
         extrema = _extrema(LOWS, LOW_TIMES)
 
-        result = _composite_counts(
+        result = _sum_counts(
             counts, extrema, interpolation=interpolation, is_only_extrema_region=is_only_extrema_region
         )
         sums, _ = _brute_composite(
@@ -160,7 +160,7 @@ class TestCompositeCountsMatchesBruteForce:
         counts = _counts()
         extrema = _extrema(LOWS, LOW_TIMES)
 
-        result = _composite_counts(
+        result = _sum_counts(
             counts, extrema, interpolation=interpolation, is_only_extrema_region=is_only_extrema_region
         )
         _, n_centres = _brute_composite(
@@ -175,10 +175,8 @@ class TestCompositeCountsMatchesBruteForce:
         close_pair_lows = [(20, 20), (22, 24)]
         close_pair = _extrema(close_pair_lows, [0, 0])
 
-        together = _composite_counts(counts, close_pair, is_only_extrema_region=True)
-        apart = [
-            _composite_counts(counts, _extrema([low], [0]), is_only_extrema_region=True) for low in close_pair_lows
-        ]
+        together = _sum_counts(counts, close_pair, is_only_extrema_region=True)
+        apart = [_sum_counts(counts, _extrema([low], [0]), is_only_extrema_region=True) for low in close_pair_lows]
 
         for name in ("n_obs", "n_mog", "n_centres"):
             np.testing.assert_allclose(together[name].to_numpy(), sum(run[name].to_numpy() for run in apart), rtol=1e-6)
@@ -187,41 +185,41 @@ class TestCompositeCountsMatchesBruteForce:
         counts = _counts()
         extrema = _extrema(LOWS, LOW_TIMES)
 
-        whole = _composite_counts(counts, extrema)
-        region = _composite_counts(counts, extrema, is_only_extrema_region=True)
+        whole = _sum_counts(counts, extrema)
+        region = _sum_counts(counts, extrema, is_only_extrema_region=True)
 
         assert (region["n_centres"].to_numpy() <= whole["n_centres"].to_numpy()).all()
         assert (region["n_centres"].to_numpy() < whole["n_centres"].to_numpy()).any()
 
 
-class TestCompositeCountsContract:
+class TestSumCountsContract:
     def test_selects_only_grid_variables(self) -> None:
-        result = _composite_counts(_counts(), _extrema(LOWS, LOW_TIMES))
+        result = _sum_counts(_counts(), _extrema(LOWS, LOW_TIMES))
 
         assert set(result.data_vars) == {"n_obs", "n_mog", "n_centres"}
 
     def test_accepts_full_grid_observations_output_with_scalar_n_unlocated(self) -> None:
         counts = _counts()
 
-        with_scalar = _composite_counts(counts, _extrema(LOWS, LOW_TIMES))
-        without_scalar = _composite_counts(counts.drop_vars("n_unlocated"), _extrema(LOWS, LOW_TIMES))
+        with_scalar = _sum_counts(counts, _extrema(LOWS, LOW_TIMES))
+        without_scalar = _sum_counts(counts.drop_vars("n_unlocated"), _extrema(LOWS, LOW_TIMES))
 
         xr.testing.assert_identical(with_scalar, without_scalar)
 
     def test_dimensions_are_km_only(self) -> None:
-        result = _composite_counts(_counts(), _extrema(LOWS, LOW_TIMES))
+        result = _sum_counts(_counts(), _extrema(LOWS, LOW_TIMES))
 
         assert set(result["n_obs"].dims) == {"y_km", "x_km"}
         assert "n_extrema" not in result.dims
 
     def test_sum_over_lows_is_float64(self) -> None:
-        result = _composite_counts(_counts(), _extrema(LOWS, LOW_TIMES))
+        result = _sum_counts(_counts(), _extrema(LOWS, LOW_TIMES))
 
         assert result["n_obs"].dtype == np.float64
         assert result["n_mog"].dtype == np.float64
 
     def test_records_settings_as_attributes(self) -> None:
-        result = _composite_counts(
+        result = _sum_counts(
             _counts(),
             _extrema(LOWS, LOW_TIMES),
             interpolation=CompositeInterpolation.GRIDDATA,
@@ -237,8 +235,8 @@ class TestCompositeCountsContract:
         counts = _counts()
         extrema = _extrema(LOWS, LOW_TIMES)
 
-        default = composite_counts_about_extrema(counts, extrema, max_km_extent=MAX_KM, grid_km_spacing=KM_SPACING)
-        explicit = _composite_counts(counts, extrema, interpolation=CompositeInterpolation.BILINEAR)
+        default = sum_counts_about_extrema(counts, extrema, max_km_extent=MAX_KM, grid_km_spacing=KM_SPACING)
+        explicit = _sum_counts(counts, extrema, interpolation=CompositeInterpolation.BILINEAR)
 
         xr.testing.assert_identical(default, explicit)
         assert default.attrs["interpolation"] == CompositeInterpolation.BILINEAR
@@ -251,9 +249,9 @@ class TestCompositeCountsContract:
     def test_chunked_template_is_rechunked_not_rejected(self, chunks: dict[str, int]) -> None:
         counts = _counts()
         extrema = _extrema(LOWS, LOW_TIMES)
-        eager = _composite_counts(counts, extrema)
+        eager = _sum_counts(counts, extrema)
 
-        lazy = _composite_counts(counts.chunk(chunks), extrema).compute()
+        lazy = _sum_counts(counts.chunk(chunks), extrema).compute()
 
         xr.testing.assert_allclose(lazy, eager)
 
@@ -269,7 +267,7 @@ class TestCompositeCountsContract:
         extrema = _extrema(LOWS, LOW_TIMES).chunk({"time": 1})
 
         with dask.config.set(scheduler=counting_get):
-            result = _composite_counts(counts, extrema)
+            result = _sum_counts(counts, extrema)
             build_calls = list(calls)
             assert isinstance(result["n_obs"].data, da.Array)
             result.compute()
@@ -283,7 +281,7 @@ class TestCompositeCountsContract:
         counts = _counts().assign(n_obs=lambda ds: ds["n_obs"] * 0, n_mog=lambda ds: ds["n_mog"] * 0)
         extrema = _extrema([(20, 20)], [0])
 
-        result = _composite_counts(counts, extrema)
+        result = _sum_counts(counts, extrema)
 
         # The km grid has an odd number of points, so its middle point is the centre itself
         centre_index = (result.sizes["y_km"] // 2, result.sizes["x_km"] // 2)
@@ -297,7 +295,7 @@ class TestCompositeCountsContract:
         lows = [(20, 20), (1, 20)]
         extrema = _extrema(lows, [0, 0])
 
-        result = _composite_counts(counts, extrema).compute()
+        result = _sum_counts(counts, extrema).compute()
 
         assert result["n_centres"].max().item() == len(lows)
         assert result["n_centres"].min().item() < len(lows)
@@ -320,13 +318,13 @@ def _counts_with_levels(seed: int = 42) -> xr.Dataset:
     )
 
 
-class TestCompositeCountsDimNames:
+class TestSumCountsDimNames:
     def test_renamed_dims_give_the_same_sums(self) -> None:
         renames = {"time": "valid_time", "latitude": "lat", "longitude": "lon"}
         counts = _counts()
         extrema = _extrema(LOWS, LOW_TIMES)
-        default = _composite_counts(counts, extrema)
-        renamed = composite_counts_about_extrema(
+        default = _sum_counts(counts, extrema)
+        renamed = sum_counts_about_extrema(
             counts.rename(renames),
             extrema.rename(renames),
             time_dim_name="valid_time",
@@ -339,17 +337,17 @@ class TestCompositeCountsDimNames:
         xr.testing.assert_identical(renamed, default)
 
 
-class TestCompositeCountsWithLevels:
+class TestSumCountsWithLevels:
     """``vert_dim_name`` composites every level about the same centres, so each level is as if composited alone."""
 
     @staticmethod
-    def _composite_counts_with_levels(counts: xr.Dataset) -> xr.Dataset:
-        return composite_counts_about_extrema(
+    def _sum_counts_with_levels(counts: xr.Dataset) -> xr.Dataset:
+        return sum_counts_about_extrema(
             counts, _extrema(LOWS, LOW_TIMES), max_km_extent=MAX_KM, grid_km_spacing=KM_SPACING, vert_dim_name="level"
         )
 
     def test_result_has_level_and_km_dims(self) -> None:
-        result = self._composite_counts_with_levels(_counts_with_levels().chunk(LEVEL_CHUNKS))
+        result = self._sum_counts_with_levels(_counts_with_levels().chunk(LEVEL_CHUNKS))
 
         for name in ("n_obs", "n_mog", "n_centres"):
             assert set(result[name].dims) == {"level", "y_km", "x_km"}
@@ -358,22 +356,22 @@ class TestCompositeCountsWithLevels:
     def test_each_level_equals_the_composite_of_that_level_alone(self) -> None:
         counts = _counts_with_levels()
 
-        result = self._composite_counts_with_levels(counts.chunk(LEVEL_CHUNKS)).compute()
+        result = self._sum_counts_with_levels(counts.chunk(LEVEL_CHUNKS)).compute()
 
         for level in LEVELS:
-            alone = _composite_counts(counts.sel(level=level, drop=True), _extrema(LOWS, LOW_TIMES))
+            alone = _sum_counts(counts.sel(level=level, drop=True), _extrema(LOWS, LOW_TIMES))
             xr.testing.assert_allclose(result.sel(level=level, drop=True), alone)
 
     def test_sums_over_lows_are_float64(self) -> None:
-        result = self._composite_counts_with_levels(_counts_with_levels().chunk(LEVEL_CHUNKS))
+        result = self._sum_counts_with_levels(_counts_with_levels().chunk(LEVEL_CHUNKS))
 
         assert result["n_obs"].dtype == np.float64
         assert result["n_mog"].dtype == np.float64
 
     def test_level_dim_without_vert_dim_name_raises_value_error(self) -> None:
-        # Without vert_dim_name the level dim is not one of the grid's dims, so composite_counts_about_extrema refuses
+        # Without vert_dim_name the level dim is not one of the grid's dims, so sum_counts_about_extrema refuses
         # it rather than leaving composite_about_extrema to fail on a dim it doesn't expect
         counts = _counts_with_levels().chunk(LEVEL_CHUNKS)
 
         with pytest.raises(ValueError, match="vert_dim_name"):
-            _composite_counts(counts, _extrema(LOWS, LOW_TIMES))
+            _sum_counts(counts, _extrema(LOWS, LOW_TIMES))

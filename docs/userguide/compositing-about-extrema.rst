@@ -8,7 +8,7 @@ low pressure systems. There are three steps:
 2. Re-project a field about each extremum onto a common grid in km with
    :func:`~rojak.atmosphere.compositing.composite_about_extrema`, and average.
 3. Count observations on the grid of the field with :func:`~rojak.core.gridding.grid_observations`, and sum the
-   counts about every extremum with :func:`~rojak.atmosphere.compositing.composite_counts_about_extrema`.
+   counts about every extremum with :func:`~rojak.atmosphere.compositing.sum_counts_about_extrema`.
 
 Every step is lazy, built on :doc:`dask:array`. Nothing large is computed until you call ``.compute()``.
 
@@ -148,15 +148,15 @@ the template. On a global grid the longitude wraps, so either longitude conventi
 Compositing the counts
 ----------------------
 
-:func:`~rojak.atmosphere.compositing.composite_counts_about_extrema` composites the counts about every extremum and
+:func:`~rojak.atmosphere.compositing.sum_counts_about_extrema` composites the counts about every extremum and
 sums them over the extrema.
 
 .. code-block:: python
 
-    from rojak.atmosphere.compositing import N_CENTRES, composite_counts_about_extrema
+    from rojak.atmosphere.compositing import N_CENTRES, sum_counts_about_extrema
     from rojak.core.gridding import N_OBS
 
-    summed = composite_counts_about_extrema(counts, lows, max_km_extent=2000, grid_km_spacing=25).compute()
+    summed = sum_counts_about_extrema(counts, lows, max_km_extent=2000, grid_km_spacing=25).compute()
     # Dataset on (y_km, x_km) with n_obs, n_edr_gt_0.22 and n_centres
 
     rate = summed["n_edr_gt_0.22"] / summed[N_OBS]  # NaN where there were no observations

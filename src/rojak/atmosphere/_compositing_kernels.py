@@ -29,7 +29,7 @@ def project_about_centre(
     Constructs a WGS-84 orthographic projection (:class:`pyproj.Proj`) anchored at the centre and interpolates
     ``data_values`` from its native lat/lon grid onto a regular ``(y_km, x_km)`` Cartesian grid using linear
     interpolation via :func:`scipy.interpolate.griddata`. This is the shared implementation used by
-    :func:`~rojak.atmosphere.compositing._project_about_centre`.
+    :func:`~rojak.atmosphere.compositing._project_with_interpolation`.
 
     Trailing dimensions after ``(lat, lon)`` (e.g. vertical levels) share one triangulation.
 
