@@ -7,4 +7,5 @@ User Guide
    installguide
    getting_started
    example-uses
+   compositing-about-extrema
    example-extensions
