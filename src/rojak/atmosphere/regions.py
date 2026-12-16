@@ -607,13 +607,13 @@ def circular_footprint(radius: int) -> np.ndarray:
         ValueError: If ``radius`` is :math:`\\leq 0`.
 
     Example:
-    >>> footprint = circular_footprint(radius=2)
-    >>> footprint.astype(int)
-    array([[0, 0, 1, 0, 0],
-           [0, 1, 1, 1, 0],
-           [1, 1, 1, 1, 1],
-           [0, 1, 1, 1, 0],
-           [0, 0, 1, 0, 0]])
+        >>> footprint = circular_footprint(radius=2)
+        >>> footprint.astype(int)
+        array([[0, 0, 1, 0, 0],
+               [0, 1, 1, 1, 0],
+               [1, 1, 1, 1, 1],
+               [0, 1, 1, 1, 0],
+               [0, 0, 1, 0, 0]])
     """
     if radius <= 0:
         raise ValueError("Radius must be positive")
