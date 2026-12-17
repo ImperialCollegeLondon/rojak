@@ -2046,3 +2046,68 @@ class TestCompositeAboutExtremaChunks:
         np.testing.assert_array_equal(result["n_extrema"].to_numpy(), np.arange(len(extrema_indices)))
         np.testing.assert_array_equal(result["time"].to_numpy(), extrema["time"].to_numpy()[extrema_indices[:, 0]])
         np.testing.assert_allclose(result.compute().to_numpy(), expected, rtol=1e-10, equal_nan=True)
+
+
+class TestKmGrid:
+    valid_cases = ((100.0, 50.0), (100.0, 25.0), (2.0, 0.5), (1500.0, 25.0))
+    invalid_values = (0.0, -1.0, np.nan, np.inf, -np.inf)
+
+    @staticmethod
+    def _entry_point_inputs() -> tuple[xr.DataArray, xr.Dataset]:
+        lats = np.arange(30.0, 70.01, 0.5)
+        lons = np.arange(-40.0, 20.01, 0.5)
+        times = np.array(["2025-12-29T00", "2025-12-29T06"], dtype="datetime64[h]")
+        extrema = _extrema_dataset(lats, lons, times, {0: ((40, 60),)})
+        values = np.random.default_rng(42).normal(size=(times.size, lats.size, lons.size))
+        target = xr.DataArray(
+            values,
+            dims=["time", "latitude", "longitude"],
+            coords={"time": times, "latitude": lats, "longitude": lons},
+        )
+        return target, extrema
+
+    @pytest.mark.parametrize(("extent", "spacing"), valid_cases)
+    def test_grid_is_symmetric_about_zero(self, extent: float, spacing: float) -> None:
+        grid = compositing._km_grid(extent, spacing)
+        np.testing.assert_allclose(grid, -grid[::-1], atol=1e-12)
+        assert 0.0 in grid
+
+    @pytest.mark.parametrize(("extent", "spacing"), valid_cases)
+    def test_grid_ends_exactly_at_extent(self, extent: float, spacing: float) -> None:
+        grid = compositing._km_grid(extent, spacing)
+        assert grid[0] == -extent
+        assert grid[-1] == extent
+
+    @pytest.mark.parametrize(("extent", "spacing"), valid_cases)
+    def test_grid_has_whole_number_of_steps_of_spacing(self, extent: float, spacing: float) -> None:
+        grid = compositing._km_grid(extent, spacing)
+        assert grid.size == 2 * round(extent / spacing) + 1
+        np.testing.assert_allclose(np.diff(grid), spacing)
+
+    @pytest.mark.parametrize("bad", invalid_values)
+    @pytest.mark.parametrize("which", ["extent", "spacing"])
+    def test_raises_for_non_positive_or_non_finite_value(self, which: str, bad: float) -> None:
+        extent, spacing = (bad, 50.0) if which == "extent" else (100.0, bad)
+        with pytest.raises(ValueError, match=r"finite|positive"):
+            compositing._km_grid(extent, spacing)
+
+    @pytest.mark.parametrize(("extent", "spacing"), [(100.0, 30.0), (100.0, 40.0), (10.0, 3.0)])
+    def test_raises_if_extent_is_not_whole_multiple_of_spacing(self, extent: float, spacing: float) -> None:
+        with pytest.raises(ValueError, match="multiple") as excinfo:
+            compositing._km_grid(extent, spacing)
+        assert str(extent) in str(excinfo.value)
+        assert str(spacing) in str(excinfo.value)
+
+    def test_from_centres_raises_if_extent_is_not_whole_multiple_of_spacing(self) -> None:
+        target, _ = self._entry_point_inputs()
+        centres = dd.from_pandas(
+            pd.DataFrame({"time": target["time"].to_numpy()[[0]], "latitude": [50.0], "longitude": [-30.0]}),
+            npartitions=1,
+        )
+        with pytest.raises(ValueError, match="multiple"):
+            DataFramePointCompositor.from_centres(target, centres, max_km_extent=100, grid_km_spacing=30)
+
+    def test_composite_about_extrema_raises_if_extent_is_not_whole_multiple_of_spacing(self) -> None:
+        target, extrema = self._entry_point_inputs()
+        with pytest.raises(ValueError, match="multiple"):
+            composite_about_extrema(target, extrema, max_km_extent=100, grid_km_spacing=30)

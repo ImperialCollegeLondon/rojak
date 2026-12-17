@@ -70,13 +70,38 @@ class CompositeInterpolation(StrEnum):
 def _km_grid(max_km_extent: float, grid_km_spacing: float) -> np.ndarray:
     """Symmetric km coordinates of a composite grid spanning ``[-max_km_extent, +max_km_extent]``.
 
-    Used for both the x and the y axis of the output grid.
+    Used for both the x and the y axis of the output grid. The grid is built from a whole number of steps, so it is
+    symmetric, contains 0 km and ends exactly at ``±max_km_extent``.
+
+    Args:
+        max_km_extent: Half-width of the grid in km.
+        grid_km_spacing: Spacing between grid points in km.
+
+    Returns:
+        The km coordinates, from ``-max_km_extent`` to ``+max_km_extent`` in steps of ``grid_km_spacing``.
+
+    Raises:
+        ValueError: If either value is not finite and positive, or if ``max_km_extent`` is not a whole multiple of
+            ``grid_km_spacing``.
 
     Examples:
         >>> _km_grid(100.0, 50.0)
         array([-100.,  -50.,    0.,   50.,  100.])
     """
-    return np.arange(-max_km_extent, max_km_extent + 1, grid_km_spacing)
+    for name, value in (("max_km_extent", max_km_extent), ("grid_km_spacing", grid_km_spacing)):
+        if not (np.isfinite(value) and value > 0):
+            raise ValueError(f"{name} must be finite and positive, got {value}")
+
+    ratio = max_km_extent / grid_km_spacing
+    n_steps = round(ratio)
+
+    if not np.isclose(ratio, n_steps):
+        nearest_extent = max(n_steps, 1) * grid_km_spacing
+        raise ValueError(
+            f"max_km_extent ({max_km_extent}) must be a whole multiple of grid_km_spacing ({grid_km_spacing}); "
+            f"the nearest valid max_km_extent is {nearest_extent}"
+        )
+    return np.arange(-n_steps, n_steps + 1) * grid_km_spacing
 
 
 def _composite_output_dtype(dtype: np.dtype) -> np.dtype:
