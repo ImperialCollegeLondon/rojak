@@ -8,11 +8,17 @@
 
    {% block methods %}
    .. automethod:: __init__
+   {% if '__call__' in members %}
+   .. automethod:: __call__
+   {% endif %}
 
-   {% if methods %}
+   {% if methods or '__call__' in members %}
    .. rubric:: {{ _('Methods') }}
 
    .. autosummary::
+   {% if '__call__' in members %}
+      ~{{ name }}.__call__
+   {% endif %}
    {% for item in methods %}
       ~{{ name }}.{{ item }}
    {%- endfor %}
