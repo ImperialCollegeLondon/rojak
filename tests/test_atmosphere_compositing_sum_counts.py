@@ -19,7 +19,7 @@ import xarray as xr
 from dask.local import get_sync
 
 from rojak.atmosphere._compositing_kernels import bilinear_project_about_centre, project_about_centre
-from rojak.atmosphere.compositing import CompositeInterpolation, sum_counts_about_extrema
+from rojak.atmosphere.compositing import CompositeInterpolation, ExtremaCompositor, sum_counts_about_extrema
 
 LATITUDES: np.ndarray = np.arange(40.0, 60.0 + 0.5, 0.5)
 LONGITUDES: np.ndarray = np.arange(-20.0, 0.0 + 0.5, 0.5)
@@ -27,6 +27,9 @@ TIMES: pd.DatetimeIndex = pd.to_datetime(["2024-01-08T00:00", "2024-01-08T06:00"
 MAX_KM: float = 300.0
 KM_SPACING: float = 50.0
 GRIDDATA_BUFFER: float = 0.5  # the default lat_lon_buffer of the composite path
+# The composites are float32 and are summed in float64, so the float32 rounding of each composite sets the tolerance.
+FLOAT32_RTOL: float = 1e-5
+FLOAT32_ATOL: float = 1e-6
 
 
 def _counts(seed: int = 42) -> xr.Dataset:
@@ -150,7 +153,7 @@ class TestSumCountsMatchesBruteForce:
         )
 
         for name in sums:
-            np.testing.assert_allclose(result[name].to_numpy(), sums[name], rtol=1e-5, atol=1e-6)
+            np.testing.assert_allclose(result[name].to_numpy(), sums[name], rtol=FLOAT32_RTOL, atol=FLOAT32_ATOL)
 
     @pytest.mark.parametrize("interpolation", [CompositeInterpolation.BILINEAR, CompositeInterpolation.GRIDDATA])
     @pytest.mark.parametrize("is_only_extrema_region", [False, True], ids=["whole-field", "extrema-region"])
@@ -375,3 +378,153 @@ class TestSumCountsWithLevels:
 
         with pytest.raises(ValueError, match="vert_dim_name"):
             _sum_counts(counts, _extrema(LOWS, LOW_TIMES))
+
+
+BOTH_INTERPOLATIONS = [CompositeInterpolation.BILINEAR, CompositeInterpolation.GRIDDATA]
+
+
+def _compositor(
+    extrema: xr.Dataset,
+    *,
+    interpolation: CompositeInterpolation = CompositeInterpolation.BILINEAR,
+    is_only_extrema_region: bool = False,
+) -> ExtremaCompositor:
+    return ExtremaCompositor.from_extrema(
+        extrema,
+        interpolation=interpolation,
+        max_km_extent=MAX_KM,
+        grid_km_spacing=KM_SPACING,
+        is_only_extrema_region=is_only_extrema_region,
+    )
+
+
+class TestExtremaCompositorSumCounts:
+    """``ExtremaCompositor.sum_counts`` is checked against the per-low kernels, never against the wrapper."""
+
+    @pytest.mark.parametrize("interpolation", BOTH_INTERPOLATIONS)
+    @pytest.mark.parametrize("is_only_extrema_region", [False, True], ids=["whole-field", "extrema-region"])
+    def test_sums_match_per_low_kernel_projection(
+        self, interpolation: CompositeInterpolation, is_only_extrema_region: bool
+    ) -> None:
+        counts = _counts()
+        extrema = _extrema(LOWS, LOW_TIMES)
+        compositor = _compositor(extrema, interpolation=interpolation, is_only_extrema_region=is_only_extrema_region)
+
+        result = compositor.sum_counts(counts)
+        sums, n_centres = _brute_composite(
+            counts, extrema, interpolation=interpolation, is_only_extrema_region=is_only_extrema_region
+        )
+
+        for name in sums:
+            np.testing.assert_allclose(result[name].to_numpy(), sums[name], rtol=FLOAT32_RTOL, atol=FLOAT32_ATOL)
+        np.testing.assert_array_equal(result["n_centres"].to_numpy(), n_centres)
+
+    @pytest.mark.parametrize("interpolation", BOTH_INTERPOLATIONS)
+    @pytest.mark.parametrize("is_only_extrema_region", [False, True], ids=["whole-field", "extrema-region"])
+    def test_sums_with_levels_match_per_low_kernel_projection_of_each_level(
+        self, interpolation: CompositeInterpolation, is_only_extrema_region: bool
+    ) -> None:
+        counts = _counts_with_levels()
+        extrema = _extrema(LOWS, LOW_TIMES)
+        compositor = _compositor(extrema, interpolation=interpolation, is_only_extrema_region=is_only_extrema_region)
+
+        result = compositor.sum_counts(counts.chunk(LEVEL_CHUNKS), vert_dim_name="level").compute()
+
+        assert set(result["n_obs"].dims) == {"level", "y_km", "x_km"}
+        for level in LEVELS:
+            sums, n_centres = _brute_composite(
+                counts.sel(level=level, drop=True),
+                extrema,
+                interpolation=interpolation,
+                is_only_extrema_region=is_only_extrema_region,
+            )
+            for name in sums:
+                np.testing.assert_allclose(
+                    result[name].sel(level=level).to_numpy(), sums[name], rtol=FLOAT32_RTOL, atol=FLOAT32_ATOL
+                )
+            np.testing.assert_array_equal(result["n_centres"].sel(level=level).to_numpy(), n_centres)
+
+    @pytest.mark.parametrize("interpolation", BOTH_INTERPOLATIONS)
+    @pytest.mark.parametrize("is_only_extrema_region", [False, True], ids=["whole-field", "extrema-region"])
+    def test_attributes_record_the_settings_of_the_compositor(
+        self, interpolation: CompositeInterpolation, is_only_extrema_region: bool
+    ) -> None:
+        compositor = _compositor(
+            _extrema(LOWS, LOW_TIMES), interpolation=interpolation, is_only_extrema_region=is_only_extrema_region
+        )
+
+        result = compositor.sum_counts(_counts())
+
+        assert result.attrs["interpolation"] == interpolation
+        assert result.attrs["max_km_extent"] == MAX_KM
+        assert result.attrs["grid_km_spacing"] == KM_SPACING
+        assert result.attrs["is_only_extrema_region"] is is_only_extrema_region
+
+    def test_sums_of_different_counts_share_one_km_grid(self) -> None:
+        compositor = _compositor(_extrema(LOWS, LOW_TIMES))
+
+        first = compositor.sum_counts(_counts(seed=1))
+        second = compositor.sum_counts(_counts(seed=2))
+
+        xr.testing.assert_equal(first["n_centres"], second["n_centres"])
+        xr.align(first, second, join="exact")
+
+
+class TestSumCountsComputesNothingExtra:
+    @staticmethod
+    def _counting_scheduler(calls: list[object]) -> Any:
+        def counting_get(dsk: Mapping[Any, Any], keys: Any, **kwargs: Any) -> Any:
+            calls.append(keys)
+            return get_sync(dsk, keys, **kwargs)
+
+        return counting_get
+
+    def test_two_sums_from_one_compositor_compute_nothing_after_it_is_built(self) -> None:
+        calls: list[object] = []
+        extrema = _extrema(LOWS, LOW_TIMES).chunk({"time": 1})
+        first = _counts(seed=1).chunk({"time": 1, "latitude": 21, "longitude": 21})
+        second = _counts(seed=2).chunk({"time": 1, "latitude": 21, "longitude": 21})
+
+        with dask.config.set(scheduler=self._counting_scheduler(calls)):
+            compositor = _compositor(extrema)
+            built = len(calls)
+            result_a = compositor.sum_counts(first)
+            result_b = compositor.sum_counts(second)
+
+            assert built == 1
+            assert len(calls) == built
+            assert isinstance(result_a["n_obs"].data, da.Array)
+            assert isinstance(result_b["n_obs"].data, da.Array)
+
+        expected_a, _ = _brute_composite(
+            first.compute(),
+            extrema.compute(),
+            interpolation=CompositeInterpolation.BILINEAR,
+            is_only_extrema_region=False,
+        )
+        np.testing.assert_allclose(
+            result_a["n_obs"].compute().to_numpy(), expected_a["n_obs"], rtol=FLOAT32_RTOL, atol=FLOAT32_ATOL
+        )
+
+    def test_counts_without_grid_variables_raise_before_the_extrema_are_counted(self) -> None:
+        calls: list[object] = []
+        extrema = _extrema(LOWS, LOW_TIMES).chunk({"time": 1})
+        no_grid_variables = xr.Dataset({"n_unlocated": xr.DataArray(np.int64(5))})
+
+        with dask.config.set(scheduler=self._counting_scheduler(calls)):
+            with pytest.raises(ValueError, match="at least one variable"):
+                sum_counts_about_extrema(no_grid_variables, extrema, max_km_extent=MAX_KM, grid_km_spacing=KM_SPACING)
+
+            assert calls == []
+
+    def test_counts_with_an_extra_dim_raise_before_the_extrema_are_counted(self) -> None:
+        calls: list[object] = []
+        extrema = _extrema(LOWS, LOW_TIMES).chunk({"time": 1})
+
+        with dask.config.set(scheduler=self._counting_scheduler(calls)):
+            with pytest.raises(ValueError, match="vert_dim_name"):
+                sum_counts_about_extrema(
+                    _counts_with_levels(), extrema, max_km_extent=MAX_KM, grid_km_spacing=KM_SPACING
+                )
+
+            assert calls == []
