@@ -20,9 +20,9 @@ The re-projection of a single field about a single centre is implemented in
 :mod:`rojak.atmosphere._compositing_kernels`.
 """
 
+import dataclasses
 import functools
 from collections.abc import Sequence
-from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Self, assert_never, overload
 
@@ -377,7 +377,7 @@ def _as_dask_backed(variable: xr.DataArray) -> xr.DataArray:
     return variable if isinstance(variable.data, da.Array) else variable.copy(data=da.asarray(variable.data))
 
 
-@dataclass(frozen=True, eq=False)
+@dataclasses.dataclass(frozen=True, eq=False)
 class ExtremaCompositor:
     """Composite fields onto a common km-scale grid about the same extrema, counting the extrema only once.
 
@@ -1038,7 +1038,7 @@ def _composite_block_about_rows(
     return result
 
 
-@dataclass(frozen=True, eq=False)
+@dataclasses.dataclass(frozen=True, eq=False)
 class _TargetGrid:
     """Dimensions, coordinates and chunks of the fields composited by :class:`DataFramePointCompositor`.
 
@@ -1207,7 +1207,7 @@ class _TargetGrid:
         return by_chunk, counts_per_chunk
 
 
-@dataclass(frozen=True, eq=False)
+@dataclasses.dataclass(frozen=True, eq=False)
 class DataFramePointCompositor:
     """Composite fields on a common grid about the centres stored in a :class:`dask.dataframe.DataFrame`.
 
