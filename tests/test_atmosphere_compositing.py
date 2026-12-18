@@ -1,3 +1,4 @@
+import dataclasses
 import functools
 import pickle
 from collections import Counter
@@ -1726,7 +1727,7 @@ class TestCompositeAboutExtremaGraph:
 
 
 class TestCompositeBlockAboutExtrema:
-    """One block of time steps, composited about its extrema. The centres are the bool mask of the block."""
+    """One block of time steps, composited about its extrema, given as a ``(k, 3)`` array of (step, row, column)."""
 
     lats: np.ndarray = np.arange(30.0, 50.01, 0.5)
     lons: np.ndarray = np.arange(-40.0, -9.99, 0.5)
@@ -1737,11 +1738,9 @@ class TestCompositeBlockAboutExtrema:
     def _field(self, n_steps: int, *trailing: int, seed: int = 42) -> np.ndarray:
         return np.random.default_rng(seed).normal(size=(n_steps, self.lats.size, self.lons.size, *trailing))
 
-    def _mask(self, n_steps: int, centres: Sequence[tuple[int, int, int]]) -> np.ndarray:
-        mask = np.zeros((n_steps, self.lats.size, self.lons.size), dtype=bool)
-        for step, row, column in centres:
-            mask[step, row, column] = True
-        return mask
+    def _centres(self, centres: Sequence[tuple[int, int, int]]) -> np.ndarray:
+        """``(k, 3)`` int array of (step, row, column), in row-major order as ``np.argwhere`` gives them."""
+        return np.array(sorted(centres), dtype=np.intp).reshape(-1, 3)
 
     def _composite(
         self,
@@ -1786,9 +1785,9 @@ class TestCompositeBlockAboutExtrema:
     def test_extrema_are_in_row_major_order(self, interpolation: CompositeInterpolation) -> None:
         field = self._field(1)
         # Written out of order on purpose. Row-major visits row 5 first, left to right
-        mask = self._mask(1, [(0, 20, 30), (0, 5, 40), (0, 5, 10)])
+        centres = self._centres([(0, 20, 30), (0, 5, 40), (0, 5, 10)])
 
-        result = self._composite(field, mask, interpolation=interpolation)
+        result = self._composite(field, centres, interpolation=interpolation)
 
         assert result.shape[0] == 3  # noqa: PLR2004
         for extremum, (row, column) in enumerate([(5, 10), (5, 40), (20, 30)]):
@@ -1801,7 +1800,7 @@ class TestCompositeBlockAboutExtrema:
         field = self._field(3)
         extrema_indices = [(0, 8, 12), (0, 20, 30), (1, 15, 15), (2, 5, 40), (2, 25, 10)]
 
-        result = self._composite(field, self._mask(3, extrema_indices), interpolation=interpolation)
+        result = self._composite(field, self._centres(extrema_indices), interpolation=interpolation)
 
         assert result.shape[0] == len(extrema_indices)
         for extremum, (step, row, column) in enumerate(extrema_indices):
@@ -1821,7 +1820,7 @@ class TestCompositeBlockAboutExtrema:
             own_regions.append(own_region)
         original = field.copy()
 
-        result = self._composite(field, self._mask(2, extrema_indices), filtered)
+        result = self._composite(field, self._centres(extrema_indices), filtered)
 
         for extremum, (step, row, column) in enumerate(extrema_indices):
             masked = np.where(own_regions[extremum], field[step], np.nan)
@@ -1838,7 +1837,7 @@ class TestCompositeBlockAboutExtrema:
         filtered = np.zeros(field.shape[:3])
         filtered[0, 9:12, 19:22] = 1.0
 
-        result = self._composite(field, self._mask(1, [(0, 10, 20)]), filtered)
+        result = self._composite(field, self._centres([(0, 10, 20)]), filtered)
 
         own_region = filtered[0] == 1.0
         for level in range(2):
@@ -1855,7 +1854,7 @@ class TestCompositeBlockAboutExtrema:
         field = self._field(2, 2, 3)
         extrema_indices = [(0, 12, 14), (1, 6, 22), (1, 18, 40)]
 
-        result = self._composite(field, self._mask(2, extrema_indices), interpolation=interpolation)
+        result = self._composite(field, self._centres(extrema_indices), interpolation=interpolation)
 
         n_km = round(2 * self.max_km_extent / self.grid_km_spacing) + 1
         assert result.shape == (len(extrema_indices), n_km, n_km, 2, 3)
@@ -1873,7 +1872,7 @@ class TestCompositeBlockAboutExtrema:
 
         result = self._composite(
             field,
-            self._mask(2, [(1, 14, 33)]),
+            self._centres([(1, 14, 33)]),
             interpolation=interpolation,
         )
 
@@ -1885,7 +1884,7 @@ class TestCompositeBlockAboutExtrema:
 
         result = self._composite(
             field,
-            self._mask(1, [(0, 10, 10)]),
+            self._centres([(0, 10, 10)]),
             out_dtype=np.float32,
         )
 
@@ -2046,3 +2045,75 @@ class TestCompositeAboutExtremaChunks:
         np.testing.assert_array_equal(result["n_extrema"].to_numpy(), np.arange(len(extrema_indices)))
         np.testing.assert_array_equal(result["time"].to_numpy(), extrema["time"].to_numpy()[extrema_indices[:, 0]])
         np.testing.assert_allclose(result.compute().to_numpy(), expected, rtol=1e-10, equal_nan=True)
+
+
+class TestDataFramePointCompositorPublicFields:
+    def test_only_parameters_are_public_fields(self):
+        names = [field.name for field in dataclasses.fields(DataFramePointCompositor)]
+        public = {name for name in names if not name.startswith("_")}
+        assert public == {"centre_dim_name", "interpolation", "lat_lon_buffer"}
+
+
+class TestKmGrid:
+    valid_cases = ((100.0, 50.0), (100.0, 25.0), (2.0, 0.5), (1500.0, 25.0))
+    invalid_values = (0.0, -1.0, np.nan, np.inf, -np.inf)
+
+    @staticmethod
+    def _entry_point_inputs() -> tuple[xr.DataArray, xr.Dataset]:
+        lats = np.arange(30.0, 70.01, 0.5)
+        lons = np.arange(-40.0, 20.01, 0.5)
+        times = np.array(["2025-12-29T00", "2025-12-29T06"], dtype="datetime64[h]")
+        extrema = _extrema_dataset(lats, lons, times, {0: ((40, 60),)})
+        values = np.random.default_rng(42).normal(size=(times.size, lats.size, lons.size))
+        target = xr.DataArray(
+            values,
+            dims=["time", "latitude", "longitude"],
+            coords={"time": times, "latitude": lats, "longitude": lons},
+        )
+        return target, extrema
+
+    @pytest.mark.parametrize(("extent", "spacing"), valid_cases)
+    def test_grid_is_symmetric_about_zero(self, extent: float, spacing: float) -> None:
+        grid = compositing._km_grid(extent, spacing)
+        np.testing.assert_allclose(grid, -grid[::-1], atol=1e-12)
+        assert 0.0 in grid
+
+    @pytest.mark.parametrize(("extent", "spacing"), valid_cases)
+    def test_grid_ends_exactly_at_extent(self, extent: float, spacing: float) -> None:
+        grid = compositing._km_grid(extent, spacing)
+        assert grid[0] == -extent
+        assert grid[-1] == extent
+
+    @pytest.mark.parametrize(("extent", "spacing"), valid_cases)
+    def test_grid_has_whole_number_of_steps_of_spacing(self, extent: float, spacing: float) -> None:
+        grid = compositing._km_grid(extent, spacing)
+        assert grid.size == 2 * round(extent / spacing) + 1
+        np.testing.assert_allclose(np.diff(grid), spacing)
+
+    @pytest.mark.parametrize("bad", invalid_values)
+    @pytest.mark.parametrize("which", ["extent", "spacing"])
+    def test_raises_for_non_positive_or_non_finite_value(self, which: str, bad: float) -> None:
+        extent, spacing = (bad, 50.0) if which == "extent" else (100.0, bad)
+        with pytest.raises(ValueError, match=r"finite|positive"):
+            compositing._km_grid(extent, spacing)
+
+    @pytest.mark.parametrize(("extent", "spacing"), [(100.0, 30.0), (100.0, 40.0), (10.0, 3.0)])
+    def test_raises_if_extent_is_not_whole_multiple_of_spacing(self, extent: float, spacing: float) -> None:
+        with pytest.raises(ValueError, match="multiple") as excinfo:
+            compositing._km_grid(extent, spacing)
+        assert str(extent) in str(excinfo.value)
+        assert str(spacing) in str(excinfo.value)
+
+    def test_from_centres_raises_if_extent_is_not_whole_multiple_of_spacing(self) -> None:
+        target, _ = self._entry_point_inputs()
+        centres = dd.from_pandas(
+            pd.DataFrame({"time": target["time"].to_numpy()[[0]], "latitude": [50.0], "longitude": [-30.0]}),
+            npartitions=1,
+        )
+        with pytest.raises(ValueError, match="multiple"):
+            DataFramePointCompositor.from_centres(target, centres, max_km_extent=100, grid_km_spacing=30)
+
+    def test_composite_about_extrema_raises_if_extent_is_not_whole_multiple_of_spacing(self) -> None:
+        target, extrema = self._entry_point_inputs()
+        with pytest.raises(ValueError, match="multiple"):
+            composite_about_extrema(target, extrema, max_km_extent=100, grid_km_spacing=30)
