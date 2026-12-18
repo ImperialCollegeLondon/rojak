@@ -415,7 +415,8 @@ class ExtremaCompositor:
     mask out the other regions, so that path still depends on ``extrema`` when computed. Composites from one
     compositor share the tasks of that field, so computing them together reads it once. See
     :func:`composite_about_extrema` for how the compositing works and what the output holds. :meth:`sum_counts` is the
-    counterpart of :func:`sum_counts_about_extrema` for several sums of counts about the same extrema.
+    counterpart of :func:`sum_counts_about_extrema` for several sums of counts about the same extrema. To composite
+    about the extrema at only some of the time steps, narrow the compositor with :meth:`for_times`.
 
     Attributes:
         interpolation: Interpolation used to map the data onto the km grid.

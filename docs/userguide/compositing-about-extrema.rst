@@ -267,6 +267,62 @@ expensive.
         masked(mslp - mslp.mean("time")).mean("n_extrema"),
     )
 
+Compositing about a subset of the time steps
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Counts are sometimes on fewer time steps than the extrema, or shifted in time from them.
+:meth:`~rojak.atmosphere.compositing.ExtremaCompositor.for_times` returns a compositor with only the extrema at the time
+steps given, so one compositor can serve each set of counts. It does not compute the extrema. It reads the values of
+``times`` into memory, a small array of labels, and nothing else is computed.
+
+.. code-block:: python
+
+    compositor = ExtremaCompositor.from_extrema(
+        lows,
+        interpolation=CompositeInterpolation.BILINEAR,
+        max_km_extent=2000,
+        grid_km_spacing=25,
+    )
+
+    # Counts whose time coordinate is shifted backwards in time
+    sums_shifted_backwards = compositor.for_times(counts_shifted_backwards.time).sum_counts(counts_shifted_backwards)
+    # Counts whose time coordinate is shifted forwards in time
+    sums_shifted_forwards = compositor.for_times(counts_shifted_forwards.time).sum_counts(counts_shifted_forwards)
+
+    summed_backwards = sums_shifted_backwards.compute()
+
+Here ``compositor`` is the one built above. Narrow the compositor, not the extrema: ``lows`` is a Dataset on this page,
+so ``lows.for_times`` does not exist. The narrowed compositor keeps the settings of the one it is called on, and that
+compositor is not changed.
+
+Times the compositor does not have are ignored, unlike with ``.sel``. This includes times with no extrema, which were
+dropped when the compositor was built. So time steps in the counts that have no extrema add nothing.
+
+If none of the time steps with extrema is in the times given,
+:meth:`~rojak.atmosphere.compositing.ExtremaCompositor.for_times` raises a :class:`ValueError`. A loop over time
+windows, some of which may hold no extrema, must catch it. A times array of the wrong dtype also makes ``for_times``
+raise :class:`ValueError`, so check the dtype once before the loop. The ``try`` then wraps the ``for_times`` call alone,
+and its ``except`` means only that there are no extrema in this window:
+
+.. code-block:: python
+
+    # Checked once, before the loop, so the except below only catches "no extrema in this window"
+    if counts.time.dtype.kind != compositor.step_times.dtype.kind:
+        raise ValueError(
+            f"Expected counts.time of kind {compositor.step_times.dtype.kind}, got {counts.time.dtype}"
+        )
+
+    sums = []
+    for window_times in windows:  # time labels of each window, taken from counts.time
+        try:
+            narrowed = compositor.for_times(window_times)
+        except ValueError:  # no time step with extrema in this window
+            continue
+        sums.append(narrowed.sum_counts(counts.sel(time=window_times)))
+
+Narrowing does not find the extrema again. It reads the values of each ``window_times`` into memory, which is small, but
+the extrema are found only once, when the compositor is built, however many windows there are.
+
 Choosing the settings
 ^^^^^^^^^^^^^^^^^^^^^
 
