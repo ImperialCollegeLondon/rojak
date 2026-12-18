@@ -555,6 +555,66 @@ class ExtremaCompositor:
         """Total number of extrema, which is the length of every composite."""
         return int(self.extrema_per_step.sum())
 
+    def for_times(self, times: xr.DataArray) -> Self:
+        """Narrow the compositor to the extrema at the time steps in ``times``. Computes nothing about the extrema.
+
+        Keeps only the time steps of :attr:`step_times` whose time is in ``times``, in the compositor's order rather
+        than the order of ``times``, so the result equals a compositor built from ``extrema`` at the kept time steps,
+        in their original order. The extrema are not found again. Use it to composite, or sum counts, about the
+        extrema at some of the time steps, for example when the target covers fewer time steps than the extrema. The
+        compositor it is called on is not changed.
+
+        Times in ``times`` that are not in :attr:`step_times` are ignored, unlike with ``.sel``. The compositor
+        cannot tell a time step without extrema, dropped when it was built, from a time that was never in
+        ``extrema``, so ignoring both is the only consistent rule.
+
+        Args:
+            times (xr.DataArray): Time labels to keep, typically the time coordinate of the target. Only its values
+                are used. They are read eagerly, because the kept time steps decide the sizes of the narrowed arrays,
+                so which steps to keep must be known in memory. Reading them computes ``times`` only, never
+                ``extrema``. Pass in-memory labels such as a time coordinate; a dask-backed ``times`` is computed
+                once. Its dtype must be of the same kind as :attr:`step_times` (``datetime64`` of any precision
+                matches ``datetime64``). Note that object arrays of strings and cftime objects are both of kind
+                ``"O"``, so they are not told apart here. Numpy string arrays are of kind ``"U"`` and are rejected
+                against ``datetime64`` time steps.
+
+        Returns:
+            ExtremaCompositor: New compositor with the same settings and only the extrema at the kept time steps.
+
+        Raises:
+            ValueError: If ``times`` is not of the same dtype kind as :attr:`step_times`.
+            ValueError: If none of the time steps with extrema is in ``times``. A loop over time windows that may
+                hold no extrema must catch this.
+
+        Example:
+            >>> lows = ExtremaCompositor.from_extrema(
+            ...     extrema, interpolation=CompositeInterpolation.BILINEAR
+            ... )  # doctest: +SKIP
+            >>> sums_shifted_backwards = lows.for_times(counts_shifted_backwards.time).sum_counts(
+            ...     counts_shifted_backwards
+            ... )  # doctest: +SKIP
+        """
+        if times.dtype.kind != self.step_times.dtype.kind:
+            raise ValueError(
+                f"Expected times of the same kind as the time steps of the extrema ({self.step_times.dtype}), "
+                f"got {times.dtype}"
+            )
+        is_within_times: np.ndarray = xr.DataArray(self.step_times, dims=self.time_dim_name).isin(times).to_numpy()
+        if not is_within_times.any():
+            raise ValueError("Expected times to contain at least one time step with extrema")
+
+        centres, extrema_per_step, step_times = _keep_relevant_steps(
+            self._centres, self.extrema_per_step, self.step_times, is_within_times
+        )
+        return dataclasses.replace(
+            self,
+            extrema_per_step=extrema_per_step,
+            step_times=step_times,
+            _centres=centres,
+            # Slicing with a numpy mask stays lazy and keeps the parent's chunk tasks
+            _filtered=None if self._filtered is None else self._filtered[is_within_times],
+        )
+
     @overload
     def __call__(
         self, target_data: xr.DataArray, *, vert_dim_name: str | None = None, num_extrema_dim: str = "n_extrema"

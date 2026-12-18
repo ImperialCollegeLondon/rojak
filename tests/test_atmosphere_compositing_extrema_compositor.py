@@ -365,6 +365,160 @@ class TestExtremaCompositorPickle:
         )
 
 
+def _times(indices: list[int]) -> xr.DataArray:
+    return xr.DataArray(TIMES[indices], dims="time")
+
+
+class TestExtremaCompositorForTimes:
+    """``for_times`` is checked against a compositor built from ``extrema.sel(time=times)``."""
+
+    @pytest.mark.parametrize("is_lazy", [False, True], ids=["numpy_extrema", "dask_extrema"])
+    @pytest.mark.parametrize("is_only_extrema_region", [False, True], ids=["whole-field", "extrema-region"])
+    @pytest.mark.parametrize("interpolation", list(CompositeInterpolation))
+    @pytest.mark.parametrize(
+        "subset",
+        [
+            pytest.param([0, 3], id="drops_a_middle_step_with_extrema"),
+            pytest.param([1, 2], id="includes_a_step_without_extrema"),
+            pytest.param([3], id="single_step"),
+            pytest.param([0, 1, 2, 3], id="all_steps"),
+        ],
+    )
+    def test_equals_a_compositor_built_from_the_subset(
+        self, subset: list[int], interpolation: CompositeInterpolation, is_only_extrema_region: bool, is_lazy: bool
+    ) -> None:
+        extrema = _extrema()
+        given = _lazy(extrema) if is_lazy else extrema
+        options: dict[str, Any] = {"interpolation": interpolation, "is_only_extrema_region": is_only_extrema_region}
+        times = _times(subset)
+        field = _field(42).sel(time=times.to_numpy())
+
+        narrowed = _compositor(given, **options).for_times(times)
+        direct = _compositor(given.sel(time=times.to_numpy()), **options)
+
+        assert isinstance(narrowed, ExtremaCompositor)
+        np.testing.assert_array_equal(narrowed.step_times, direct.step_times)
+        np.testing.assert_array_equal(narrowed.extrema_per_step, direct.extrema_per_step)
+        np.testing.assert_array_equal(narrowed._centres, direct._centres)
+        assert narrowed.n_extrema == direct.n_extrema
+        xr.testing.assert_equal(narrowed(field).compute(), direct(field).compute())
+
+    def test_keeps_the_settings_of_the_parent(self) -> None:
+        parent = _compositor(_extrema(), interpolation=CompositeInterpolation.BILINEAR, is_only_extrema_region=True)
+
+        narrowed = parent.for_times(_times([0, 3]))
+
+        for field in dataclasses.fields(parent):
+            if field.name in {"extrema_per_step", "step_times", "_centres", "_filtered"}:
+                continue
+            assert getattr(narrowed, field.name) is getattr(parent, field.name), field.name
+
+    def test_ignores_times_the_compositor_does_not_have(self) -> None:
+        compositor = _compositor(_extrema())
+        unknown = np.datetime64("2030-01-01T00", "h")
+        times = xr.DataArray(np.array([TIMES[3], unknown]), dims="time")
+
+        narrowed = compositor.for_times(times)
+
+        np.testing.assert_array_equal(narrowed.step_times, TIMES[[3]])
+        np.testing.assert_array_equal(narrowed.extrema_per_step, [2])
+
+    def test_order_follows_the_compositor_not_times(self) -> None:
+        compositor = _compositor(_extrema(), is_only_extrema_region=True)
+        field = _field(42).sel(time=TIMES[[0, 2, 3]])
+
+        in_order = compositor.for_times(_times([0, 2, 3]))
+        reversed_ = compositor.for_times(_times([3, 2, 0]))
+
+        np.testing.assert_array_equal(reversed_.step_times, TIMES[[0, 2, 3]])
+        np.testing.assert_array_equal(reversed_._centres, in_order._centres)
+        xr.testing.assert_equal(reversed_(field).compute(), in_order(field).compute())
+
+    @pytest.mark.parametrize("unit", ["ns", "s", "m"])
+    @pytest.mark.parametrize("subset", [[0, 2, 3], [0, 3]], ids=["all_extrema_steps", "drops_a_step"])
+    def test_times_of_another_precision_keep_the_same_steps(self, unit: str, subset: list[int]) -> None:
+        extrema = _extrema()
+        times = _times(subset).astype(f"datetime64[{unit}]")
+        field = _field(42).sel(time=TIMES[subset])
+
+        narrowed = _compositor(extrema).for_times(times)
+        direct = _compositor(extrema.sel(time=TIMES[subset]))
+
+        np.testing.assert_array_equal(narrowed.step_times, direct.step_times)
+        np.testing.assert_array_equal(narrowed._centres, direct._centres)
+        xr.testing.assert_equal(narrowed(field).compute(), direct(field).compute())
+
+    def test_chaining_restricts_to_the_times_in_both(self) -> None:
+        compositor = _compositor(_extrema(), is_only_extrema_region=True)
+        field = _field(42).sel(time=TIMES[[3]])
+
+        chained = compositor.for_times(_times([0, 2, 3])).for_times(_times([3]))
+        once = compositor.for_times(_times([3]))
+
+        np.testing.assert_array_equal(chained._centres, once._centres)
+        xr.testing.assert_equal(chained(field).compute(), once(field).compute())
+
+    def test_chaining_with_disjoint_times_raises(self) -> None:
+        compositor = _compositor(_extrema())
+
+        with pytest.raises(ValueError, match="at least one time step with extrema"):
+            compositor.for_times(_times([0, 2])).for_times(_times([3]))
+
+    @pytest.mark.parametrize("is_lazy", [False, True], ids=["numpy_extrema", "dask_extrema"])
+    def test_parent_is_unchanged(self, is_lazy: bool) -> None:
+        extrema = _extrema()
+        parent = _compositor(_lazy(extrema) if is_lazy else extrema, is_only_extrema_region=True)
+        field = _field(42)
+        centres, step_times = parent._centres.copy(), parent.step_times.copy()
+        per_step, n_extrema = parent.extrema_per_step.copy(), parent.n_extrema
+        before = parent(field).compute()
+
+        parent.for_times(_times([2, 3]))
+
+        np.testing.assert_array_equal(parent._centres, centres)
+        np.testing.assert_array_equal(parent.step_times, step_times)
+        np.testing.assert_array_equal(parent.extrema_per_step, per_step)
+        assert parent.n_extrema == n_extrema
+        xr.testing.assert_equal(parent(field).compute(), before)
+
+    @pytest.mark.parametrize("name", ["extrema_per_step", "step_times", "_centres"])
+    def test_arrays_are_read_only(self, name: str) -> None:
+        narrowed = _compositor(_extrema()).for_times(_times([0, 3]))
+
+        with pytest.raises(ValueError, match="read-only"):
+            getattr(narrowed, name)[0] = getattr(narrowed, name)[-1]
+
+    @pytest.mark.parametrize(
+        "times",
+        [
+            pytest.param(xr.DataArray(np.array(["a", "b"]), dims="time"), id="strings"),
+            pytest.param(xr.DataArray(np.array([0, 1, 2]), dims="time"), id="integers"),
+        ],
+    )
+    def test_times_of_another_kind_raise(self, times: xr.DataArray) -> None:
+        with pytest.raises(ValueError, match="same kind"):
+            _compositor(_extrema()).for_times(times)
+
+    def test_times_without_a_step_with_extrema_raise(self) -> None:
+        with pytest.raises(ValueError, match="at least one time step with extrema"):
+            _compositor(_extrema()).for_times(_times([1]))
+
+    @pytest.mark.parametrize("is_lazy", [False, True], ids=["numpy_extrema", "dask_extrema"])
+    def test_a_narrowed_compositor_survives_pickle(self, is_lazy: bool) -> None:
+        extrema = _extrema()
+        narrowed = _compositor(_lazy(extrema) if is_lazy else extrema, is_only_extrema_region=True).for_times(
+            _times([0, 3])
+        )
+        field = _field(42).sel(time=TIMES[[0, 3]])
+
+        restored = pickle.loads(pickle.dumps(narrowed))
+
+        assert isinstance(restored, ExtremaCompositor)
+        np.testing.assert_array_equal(restored.step_times, narrowed.step_times)
+        np.testing.assert_array_equal(restored._centres, narrowed._centres)
+        xr.testing.assert_equal(restored(field).compute(), narrowed(field).compute())
+
+
 class TestExtremaCompositorValidation:
     """Errors in ``extrema`` come from ``from_extrema`` alone. Errors in the target come from the call."""
 
@@ -554,6 +708,56 @@ class TestExtremaCompositorCounting:
 
         assert len(starts) == built + 2
 
+    @pytest.mark.parametrize("is_only_extrema_region", [False, True], ids=["whole-field", "extrema-region"])
+    def test_narrowing_computes_nothing(self, is_only_extrema_region: bool) -> None:
+        extrema = _lazy(_extrema())
+        starts: list[int] = []
+        field = _field(1).chunk({"time": 1})
+
+        with Callback(start=lambda _dsk: starts.append(1)):
+            parent = _compositor(extrema, is_only_extrema_region=is_only_extrema_region)
+            computes_to_build = len(starts)
+            results = []
+            for window in ([0, 3], [2, 3], [3]):
+                narrowed = parent.for_times(_times(window))
+                results.append(narrowed(field.sel(time=TIMES[window])))
+
+            assert computes_to_build == 1
+            assert len(starts) == computes_to_build
+            assert all(isinstance(result.data, da.Array) for result in results)
+
+    @staticmethod
+    def _counts() -> xr.Dataset:
+        """Dask-backed grid counts for every step of ``TIMES``, one chunk per step."""
+        rng = np.random.default_rng(42)
+        dims = ("time", "latitude", "longitude")
+        shape = (TIMES.size, LATS.size, LONS.size)
+        n_obs = rng.poisson(3, size=shape).astype(np.int32)
+        n_mog = rng.binomial(n_obs, 0.3).astype(np.int32)
+        counts = xr.Dataset(
+            {"n_obs": (dims, n_obs), "n_mog": (dims, n_mog)},
+            coords={"time": TIMES, "latitude": LATS, "longitude": LONS},
+        )
+        return counts.chunk({"time": 1})
+
+    @pytest.mark.parametrize("is_only_extrema_region", [False, True], ids=["whole-field", "extrema-region"])
+    def test_narrowed_sum_counts_computes_nothing(self, is_only_extrema_region: bool) -> None:
+        extrema = _lazy(_extrema())
+        starts: list[int] = []
+        counts = self._counts()
+
+        with Callback(start=lambda _dsk: starts.append(1)):
+            parent = _compositor(extrema, is_only_extrema_region=is_only_extrema_region)
+            computes_to_build = len(starts)
+            sums = []
+            for window in ([0, 3], [2, 3], [3]):
+                narrowed = parent.for_times(_times(window))
+                sums.append(narrowed.sum_counts(counts))
+
+            assert computes_to_build == 1
+            assert len(starts) == computes_to_build
+            assert all(isinstance(array.data, da.Array) for summed in sums for array in summed.data_vars.values())
+
 
 class TestExtremaCompositorCentres:
     """The compositor keeps where each extremum is, not the mask, so a composite's tasks never read ``extrema``."""
@@ -654,6 +858,38 @@ class TestExtremaCompositorCentres:
         assert isinstance(filtered, da.Array)
         first = compositor(_field(1).chunk({"time": 1}))
         second = compositor(_field(2).chunk({"time": second_time_chunk}))
+        runs: Counter[Any] = Counter()
+
+        def count(key: Any, _dsk: Any, _state: Any) -> None:
+            if isinstance(key, tuple) and key[0] == filtered.name:
+                runs[key] += 1
+
+        with Callback(pretask=count):
+            dask_compute(first.data, second.data, scheduler="sync", optimize_graph=False)
+
+        assert len(runs) > 0
+        assert set(runs.values()) == {1}
+
+    def test_no_task_of_extrema_is_in_a_narrowed_composite_graph_without_region_masking(self) -> None:
+        extrema = self._lazy_with_tasks(_extrema())
+        extrema_layers = self._layer_names(extrema["local_extrema"].data)
+        narrowed = _compositor(extrema).for_times(_times([2, 3]))
+
+        composite = narrowed(_field(1).sel(time=TIMES[[2, 3]]).chunk({"time": 1}))
+
+        assert extrema_layers
+        assert not extrema_layers & self._layer_names(composite.data)
+        assert not extrema_layers & self._key_names(composite.data)
+
+    @pytest.mark.parametrize("lazy_extrema", [False, True], ids=["numpy_extrema", "dask_extrema"])
+    def test_each_extrema_filtered_chunk_task_runs_once_for_two_narrowed_composites(self, lazy_extrema: bool) -> None:
+        extrema = _extrema()
+        parent = _compositor(_lazy(extrema) if lazy_extrema else extrema, is_only_extrema_region=True)
+        filtered = parent._filtered
+        assert isinstance(filtered, da.Array)
+        # Step 2 is in both windows, so its chunk task is shared
+        first = parent.for_times(_times([0, 2]))(_field(1).sel(time=TIMES[[0, 2]]).chunk({"time": 1}))
+        second = parent.for_times(_times([2, 3]))(_field(2).sel(time=TIMES[[2, 3]]).chunk({"time": 1}))
         runs: Counter[Any] = Counter()
 
         def count(key: Any, _dsk: Any, _state: Any) -> None:

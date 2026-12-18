@@ -469,6 +469,26 @@ class TestExtremaCompositorSumCounts:
         xr.testing.assert_equal(first["n_centres"], second["n_centres"])
         xr.align(first, second, join="exact")
 
+    @pytest.mark.parametrize("interpolation", BOTH_INTERPOLATIONS)
+    @pytest.mark.parametrize("is_only_extrema_region", [False, True], ids=["whole-field", "extrema-region"])
+    def test_for_times_sums_equal_sum_counts_about_extrema_on_the_subset(
+        self, interpolation: CompositeInterpolation, is_only_extrema_region: bool
+    ) -> None:
+        counts = _counts().isel(time=[1, 2])
+        extrema = _extrema(LOWS, LOW_TIMES)
+        options = {"interpolation": interpolation, "is_only_extrema_region": is_only_extrema_region}
+
+        result = _compositor(extrema, **options).for_times(counts.time).sum_counts(counts)
+        expected = _sum_counts(counts, extrema.sel(time=counts.time), **options)
+
+        xr.testing.assert_equal(result.compute(), expected.compute())
+
+    def test_sum_counts_without_for_times_raises_if_counts_lack_a_step_with_extrema(self) -> None:
+        counts = _counts().isel(time=[1, 2])
+
+        with pytest.raises(ValueError, match="step of extrema to be a"):
+            _compositor(_extrema(LOWS, LOW_TIMES)).sum_counts(counts)
+
 
 class TestSumCountsComputesNothingExtra:
     @staticmethod
