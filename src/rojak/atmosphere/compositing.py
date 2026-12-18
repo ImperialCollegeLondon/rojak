@@ -377,6 +377,32 @@ def _as_dask_backed(variable: xr.DataArray) -> xr.DataArray:
     return variable if isinstance(variable.data, da.Array) else variable.copy(data=da.asarray(variable.data))
 
 
+def _keep_relevant_steps(
+    centres: np.ndarray, extrema_per_step: np.ndarray, step_times: np.ndarray, to_keep: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Keep the relevant time steps, those where ``to_keep`` is True, as new read-only arrays.
+
+    Each centre's step number is renumbered to its index among the kept steps. Boolean indexing copies, so the
+    inputs are not changed.
+
+    Args:
+        centres: Extrema as ``(step, row, column)`` rows, in row-major order.
+        extrema_per_step: Number of extrema in each step.
+        step_times: Time of each step.
+        to_keep: Boolean mask with one entry per step.
+
+    Returns:
+        The centres, extrema per step and step times of the kept steps only.
+    """
+    kept_centres: np.ndarray = centres[to_keep[centres[:, 0]]]
+    kept_centres[:, 0] = (np.cumsum(to_keep) - 1)[kept_centres[:, 0]]
+    kept_extrema_per_step: np.ndarray = extrema_per_step[to_keep]
+    kept_step_times: np.ndarray = step_times[to_keep]
+    for array in (kept_centres, kept_extrema_per_step, kept_step_times):
+        array.flags.writeable = False
+    return kept_centres, kept_extrema_per_step, kept_step_times
+
+
 @dataclasses.dataclass(frozen=True, eq=False)
 class ExtremaCompositor:
     """Composite fields onto a common km-scale grid about the same extrema, counting the extrema only once.
@@ -486,8 +512,7 @@ class ExtremaCompositor:
         centre_mask: np.ndarray | da.Array = extrema["local_extrema"].astype(bool).transpose(*step_dims).data
 
         # The one eager computation, as the length of the output depends on it. Both give the centres in row-major
-        # order (step, then row, then column), which is the order of the output. Both return a new array, so the
-        # changes below do not affect the inputs
+        # order (step, then row, then column), which is the order of the output
         centres: np.ndarray = (
             da.argwhere(centre_mask).compute() if isinstance(centre_mask, da.Array) else np.argwhere(centre_mask)
         )
@@ -496,16 +521,10 @@ class ExtremaCompositor:
         if not has_extrema.any():
             raise ValueError("Expected local_extrema of extrema to contain at least one extremum")
 
-        # Renumber each centre's step to its index among the steps with extrema, as only those are kept
-        centres[:, 0] = (np.cumsum(has_extrema) - 1)[centres[:, 0]]
-
-        extrema_per_step = extrema_per_step[has_extrema]
-        step_times: np.ndarray = extrema[time_dim_name].to_numpy()[has_extrema]
-
-        # Make arrays read-only for boolean indexing
-        extrema_per_step.flags.writeable = False
-        centres.flags.writeable = False
-        step_times.flags.writeable = False
+        # Only the steps with extrema are relevant
+        centres, extrema_per_step, step_times = _keep_relevant_steps(
+            centres, extrema_per_step, extrema[time_dim_name].to_numpy(), has_extrema
+        )
 
         filtered: da.Array | None = (
             _as_dask_backed(extrema["extrema_filtered"]).isel({time_dim_name: has_extrema}).transpose(*step_dims).data
